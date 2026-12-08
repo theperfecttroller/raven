@@ -1,0 +1,22 @@
+# Build output
+/target/
+
+# Clips and the replay buffer (when the clips folder is inside the project)
+/Clips/
+
+# ffmpeg binaries are downloaded separately (see README)
+/bin/
+
+# Local-only files
+/.test/
+*.mp3
+*.lnk
+
+# Local editor/agent settings (machine-specific paths)
+/.claude/
+
+# Private planning notes (kept out of the public repo)
+/NOTES.md
+
+# Personal website (deployed separately, not part of Raven)
+/site/

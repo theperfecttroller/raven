@@ -1,0 +1,554 @@
+//! Per-monitor replay buffers and clip saving.
+
+use anyhow::{Result, bail};
+use crossbeam_channel::Sender;
+use parking_lot::Mutex;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::audio::{self, PipeFeed, Source, SourceKind};
+use crate::config::Settings;
+use crate::events::AppEvent;
+use crate::ffmpeg::{self, Encoder};
+use crate::foreground;
+use crate::library::Library;
+use crate::monitors::Monitor;
+use crate::paths;
+use crate::proc_audio;
+use crate::shell;
+
+const SEGMENT_SECS: u32 = 2;
+
+/// Screens (by `\\.\DISPLAYn`) that Desktop Duplication refused since Raven
+/// started; they go straight to Graphics Capture when recording restarts.
+static NEEDS_GRAPHICS_CAPTURE: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// When this run of Raven set ffmpeg to the power-saving GPU (see
+/// `power_saving_set_at`); `Some(None)` once it was tried and changed nothing.
+static POWER_SAVING: parking_lot::Mutex<Option<Option<Instant>>> = parking_lot::Mutex::new(None);
+
+/// Windows refuses Desktop Duplication of a two-GPU laptop's screen to programs
+/// on the other GPU, and Graphics Capture (the fallback) draws a yellow border
+/// on Windows 10. So the first refusal sets ffmpeg to the power-saving GPU in
+/// Windows' graphics settings; ffmpegs started before that get another try.
+/// Returns when that happened, or `None` if it was already set (or couldn't be).
+fn power_saving_set_at() -> Option<Instant> {
+    let mut state = POWER_SAVING.lock();
+    if state.is_none() {
+        let exe = paths::ffmpeg();
+        *state = Some(match shell::prefer_power_saving_gpu(&exe) {
+            Ok(true) => {
+                paths::log(format!("set {} to the power-saving GPU (Windows graphics settings)", exe.display()));
+                Some(Instant::now())
+            }
+            Ok(false) => None,
+            Err(e) => {
+                paths::log(format!("couldn't set ffmpeg to the power-saving GPU: {e:#}"));
+                None
+            }
+        });
+    }
+    state.flatten()
+}
+/// A second press on the same screen within this is ignored.
+const CLIP_COOLDOWN: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecStatus {
+    Starting,
+    Recording,
+    Error(String),
+    Disabled,
+    Paused,
+}
+
+struct MonitorRecorder {
+    monitor: Monitor,
+    dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<RecStatus>>,
+}
+
+impl Drop for MonitorRecorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+struct Inner {
+    settings: Settings,
+    monitors: Vec<Monitor>,
+    recorders: Vec<MonitorRecorder>,
+    sources: Vec<Arc<Source>>,
+    encoder: Option<Encoder>,
+    paused: bool,
+    /// When each screen (device name) was last clipped, for the cooldown.
+    last_clip: HashMap<String, Instant>,
+}
+
+#[derive(Clone)]
+pub struct Capture {
+    inner: Arc<Mutex<Inner>>,
+    library: Arc<Mutex<Library>>,
+    events: Sender<AppEvent>,
+}
+
+impl Capture {
+    pub fn new(library: Arc<Mutex<Library>>, events: Sender<AppEvent>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                settings: Settings::default(),
+                monitors: Vec::new(),
+                recorders: Vec::new(),
+                sources: Vec::new(),
+                encoder: None,
+                paused: false,
+                last_clip: HashMap::new(),
+            })),
+            library,
+            events,
+        }
+    }
+
+    pub fn encoder(&self) -> Option<Encoder> {
+        self.inner.lock().encoder
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.inner.lock().paused
+    }
+
+    pub fn statuses(&self) -> Vec<(Monitor, RecStatus)> {
+        let inner = self.inner.lock();
+        inner
+            .monitors
+            .iter()
+            .map(|m| {
+                let st = inner
+                    .recorders
+                    .iter()
+                    .find(|r| r.monitor.device_name == m.device_name)
+                    .map(|r| r.status.lock().clone())
+                    .unwrap_or(if inner.paused { RecStatus::Paused } else { RecStatus::Disabled });
+                (m.clone(), st)
+            })
+            .collect()
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let settings = {
+            let mut inner = self.inner.lock();
+            inner.paused = paused;
+            inner.settings.clone()
+        };
+        self.apply(settings, self.inner.lock().monitors.clone());
+    }
+
+    /// (Re)start everything for the given settings. Runs the slow parts
+    /// (encoder probe, audio device open) on a background thread.
+    pub fn apply(&self, settings: Settings, monitors: Vec<Monitor>) {
+        {
+            let mut inner = self.inner.lock();
+            inner.recorders.clear(); // stops old ffmpeg processes
+            inner.sources.clear();
+            inner.settings = settings.clone();
+            inner.monitors = monitors.clone();
+            if inner.paused {
+                let _ = self.events.send(AppEvent::StatusChanged);
+                return;
+            }
+        }
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let encoder = ffmpeg::resolve_encoder(settings.encoder);
+            let mut sources = Vec::new();
+            if settings.record_system_audio {
+                let split = if settings.separate_discord { proc_audio::open_split() } else { None };
+                if let Some((system, discord)) = split {
+                    sources.push(system);
+                    sources.push(discord);
+                } else if let Some(s) = audio::open_source(SourceKind::System, None) {
+                    sources.push(s);
+                }
+            }
+            if settings.record_mic {
+                if let Some(s) = audio::open_source(SourceKind::Mic, settings.mic_device.as_deref()) {
+                    sources.push(s);
+                }
+            }
+            let mut inner = this.inner.lock();
+            if inner.settings != settings || inner.paused {
+                return; // superseded by a newer apply()
+            }
+            inner.encoder = Some(encoder);
+            inner.sources = sources.clone();
+            for m in &monitors {
+                let enabled = settings.monitor(&m.device_name).map(|s| s.enabled).unwrap_or(true);
+                if !enabled {
+                    continue;
+                }
+                let dir = paths::buffer_dir(&settings.clips_dir)
+                    .join(m.device_name.trim_start_matches(r"\\.\"));
+                let rec = MonitorRecorder {
+                    monitor: m.clone(),
+                    dir: dir.clone(),
+                    stop: Arc::new(AtomicBool::new(false)),
+                    status: Arc::new(Mutex::new(RecStatus::Starting)),
+                };
+                spawn_recorder_thread(
+                    m.clone(),
+                    dir,
+                    settings.clone(),
+                    encoder,
+                    sources.clone(),
+                    rec.stop.clone(),
+                    rec.status.clone(),
+                    this.events.clone(),
+                );
+                inner.recorders.push(rec);
+            }
+            drop(inner);
+            let _ = this.events.send(AppEvent::StatusChanged);
+        });
+    }
+
+    pub fn stop_all(&self) {
+        let mut inner = self.inner.lock();
+        inner.recorders.clear();
+        inner.sources.clear();
+    }
+
+    /// Save the last N seconds of `device` as a clip (async).
+    pub fn save_clip(&self, device: &str) {
+        self.save(Some(device));
+    }
+
+    /// Save a clip of every recording screen at once (async).
+    pub fn save_all(&self) {
+        self.save(None);
+    }
+
+    fn save(&self, only: Option<&str>) {
+        let pressed = SystemTime::now();
+        let now = Instant::now();
+        let (jobs, settings, tracks) = {
+            let mut inner = self.inner.lock();
+            let recs: Vec<(PathBuf, Monitor)> = inner
+                .recorders
+                .iter()
+                .filter(|r| only.is_none_or(|d| r.monitor.device_name == d))
+                .map(|r| (r.dir.clone(), r.monitor.clone()))
+                .collect();
+            if recs.is_empty() {
+                let msg = if only.is_some() { "That monitor isn't recording." } else { "No screen is recording." };
+                let _ = self.events.send(AppEvent::ClipFailed(msg.into()));
+                return;
+            }
+            // Ignore a second press on the same screen within the cooldown.
+            let recs: Vec<(PathBuf, Monitor)> = recs
+                .into_iter()
+                .filter(|(_, m)| inner.last_clip.get(&m.device_name).is_none_or(|t| now.duration_since(*t) >= CLIP_COOLDOWN))
+                .collect();
+            if recs.is_empty() {
+                return;
+            }
+            for (_, m) in &recs {
+                inner.last_clip.insert(m.device_name.clone(), now);
+            }
+            // Every buffer has a track per source; the Discord one only makes it
+            // into the clip if Discord made a sound during it.
+            let window = Duration::from_secs(inner.settings.clip_secs as u64 + 2);
+            let tracks: Vec<(usize, &'static str)> = inner
+                .sources
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.kind != SourceKind::Discord || s.heard_within(window))
+                .map(|(i, s)| (i, s.kind.title()))
+                .collect();
+            (recs, inner.settings.clone(), tracks)
+        };
+        if settings.sound_on_clip {
+            shell::play_clip_sound();
+        }
+        for (dir, monitor) in jobs {
+            let app = foreground::app_on_monitor(&monitor.device_name);
+            let library = self.library.clone();
+            let events = self.events.clone();
+            let settings = settings.clone();
+            let tracks = tracks.clone();
+            std::thread::spawn(move || {
+                // Let the current segment pick up the moment the key was pressed.
+                std::thread::sleep(Duration::from_millis(600));
+                match build_clip(&dir, &settings, &tracks, &app, &monitor, &library, pressed) {
+                    Ok(id) => {
+                        let _ = events.send(AppEvent::ClipSaved(id));
+                        if settings.auto_cleanup {
+                            let removed = library.lock().cleanup(settings.max_library_gb);
+                            if removed > 0 {
+                                let _ = events.send(AppEvent::LibraryChanged);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = events.send(AppEvent::ClipFailed(e.to_string()));
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn sanitize(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c })
+        .collect();
+    let s = s.trim().trim_end_matches('.').to_string();
+    if s.is_empty() { "Unknown".into() } else { s }
+}
+
+fn build_clip(
+    dir: &Path,
+    settings: &Settings,
+    tracks: &[(usize, &str)],
+    app: &str,
+    monitor: &Monitor,
+    library: &Arc<Mutex<Library>>,
+    pressed: SystemTime,
+) -> Result<i64> {
+    let mut segs: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().map(|x| x == "ts").unwrap_or(false))
+        .filter_map(|e| {
+            // Not `e.metadata()`: the directory entry is stale for the segment
+            // ffmpeg is still writing (size 0, old write time).
+            let md = std::fs::metadata(e.path()).ok()?;
+            (md.len() > 0).then(|| (md.modified().ok().unwrap_or(SystemTime::UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    if segs.is_empty() {
+        bail!("The replay buffer is empty. Recording may have just started.");
+    }
+    segs.sort_by_key(|(t, _)| *t);
+
+    // End the clip where the key was pressed rather than at the end of the
+    // buffer (~0.6 s later), which would also catch the clip sound. The
+    // recorder flushes every packet, so the newest segment's write time is
+    // "now" in its content; everything recorded after the press is trimmed
+    // from the end, dropping whole segments that started after it.
+    let mut outpoint = None;
+    let newest = segs.last().map(|(_, p)| p.clone()).unwrap_or_default();
+    // Probe before reading the write time, so the time covers all it saw.
+    let first_probe = ffmpeg::probe(&newest);
+    let written = std::fs::metadata(&newest).and_then(|m| m.modified());
+    if let (Some(first_probe), Ok(written)) = (first_probe, written) {
+        if let Ok(after) = written.duration_since(pressed) {
+            let mut tail = after.as_secs_f64();
+            let mut probe = Some(first_probe);
+            while let Some((_, last)) = segs.last() {
+                let Some(p) = probe.take().or_else(|| ffmpeg::probe(last)) else { break };
+                let keep = p.duration - tail;
+                if keep > 0.1 || segs.len() == 1 {
+                    outpoint = (tail > 0.0).then_some(p.start + keep.max(0.1));
+                    break;
+                }
+                tail -= p.duration;
+                segs.pop(); // started after the press
+            }
+        }
+    }
+
+    let want = (settings.clip_secs.div_ceil(SEGMENT_SECS) + 1) as usize;
+    let take: Vec<PathBuf> = segs.iter().rev().take(want).rev().map(|(_, p)| p.clone()).collect();
+
+    let now = chrono::Local::now();
+    let app_dir = settings.clips_dir.join(sanitize(app));
+    std::fs::create_dir_all(&app_dir)?;
+    let base = format!("{} {}", sanitize(app), now.format("%Y-%m-%d %H-%M-%S"));
+    let mut out = app_dir.join(format!("{base}.mp4"));
+    let mut n = 2;
+    while out.exists() {
+        out = app_dir.join(format!("{base} ({n}).mp4"));
+        n += 1;
+    }
+    paths::log(format!(
+        "clip {}: {} segments, outpoint {:?}, tracks {:?}",
+        out.display(),
+        take.len(),
+        outpoint,
+        tracks.iter().map(|(_, t)| *t).collect::<Vec<_>>()
+    ));
+    ffmpeg::concat_segments(&take, &out, tracks, outpoint)?;
+    library.lock().add_clip(&out, app, &monitor.friendly_name)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_recorder_thread(
+    monitor: Monitor,
+    dir: PathBuf,
+    settings: Settings,
+    encoder: Encoder,
+    sources: Vec<Arc<Source>>,
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<RecStatus>>,
+    events: Sender<AppEvent>,
+) {
+    std::thread::Builder::new()
+        .name(format!("raven-rec-{}", monitor.output))
+        .spawn(move || {
+            let mut failures = 0u32;
+            // RAVEN_GRAPHICS_CAPTURE=1 forces Graphics Capture, for testing it
+            // on PCs where Desktop Duplication works.
+            let forced = std::env::var_os("RAVEN_GRAPHICS_CAPTURE").is_some_and(|v| v == "1");
+            let mut capture = if forced || NEEDS_GRAPHICS_CAPTURE.lock().contains(&monitor.device_name) {
+                ffmpeg::Capture::Graphics
+            } else {
+                ffmpeg::Capture::Duplication
+            };
+            while !stop.load(Ordering::SeqCst) {
+                let _ = std::fs::create_dir_all(&dir);
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        if e.path().extension().map(|x| x == "ts").unwrap_or(false) {
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
+                }
+                let tag = monitor.device_name.trim_start_matches(r"\\.\").to_string();
+                let feeds: Vec<(PipeFeed, Arc<Source>)> = sources
+                    .iter()
+                    .filter_map(|s| PipeFeed::start(s.clone(), &format!("{tag}-{:?}", s.kind)).ok().map(|f| (f, s.clone())))
+                    .collect();
+
+                let mut cmd = ffmpeg::ffmpeg();
+                cmd.args(["-loglevel", "error"]);
+                for (feed, src) in &feeds {
+                    cmd.args(feed.input_args(src));
+                }
+                cmd.args(ffmpeg::capture_video_args(&settings, encoder, &monitor, capture));
+                cmd.args(["-map", "[v]"]);
+                for (i, (_, src)) in feeds.iter().enumerate() {
+                    cmd.args(["-map", &format!("{i}:a")]);
+                    if src.channels > 2 {
+                        cmd.args([&format!("-ac:a:{i}"), "2"]);
+                    }
+                }
+                if !feeds.is_empty() {
+                    cmd.args(["-c:a", "aac", "-b:a", "160k"]);
+                }
+                let wrap = settings.clip_secs.div_ceil(SEGMENT_SECS) + 5;
+                cmd.args([
+                    // Write each packet straight away, so a segment's write
+                    // time tells build_clip how far it has got.
+                    "-segment_format_options", "flush_packets=1",
+                    "-f", "segment",
+                    "-segment_time", &SEGMENT_SECS.to_string(),
+                    "-segment_format", "mpegts",
+                    "-segment_wrap", &wrap.to_string(),
+                    "-reset_timestamps", "1",
+                ]);
+                cmd.arg(dir.join("seg_%03d.ts"));
+                cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+                paths::log(format!("[{tag}] starting: {:?}", cmd));
+
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        *status.lock() = RecStatus::Error(format!("Couldn't start ffmpeg: {e}"));
+                        let _ = events.send(AppEvent::StatusChanged);
+                        std::thread::sleep(Duration::from_secs(5));
+                        continue;
+                    }
+                };
+                ffmpeg::adopt(&child);
+                let last_err = Arc::new(Mutex::new(String::new()));
+                let duplication_refused = Arc::new(AtomicBool::new(false));
+                let mut stderr_done = if let Some(stderr) = child.stderr.take() {
+                    let last_err = last_err.clone();
+                    let refused = duplication_refused.clone();
+                    let tag2 = tag.clone();
+                    Some(std::thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                            if !line.trim().is_empty() {
+                                if line.contains(ffmpeg::DUPLICATION_UNSUPPORTED) {
+                                    refused.store(true, Ordering::SeqCst);
+                                }
+                                paths::log(format!("[ffmpeg {}] {line}", tag2));
+                                *last_err.lock() = line;
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+                *status.lock() = RecStatus::Recording;
+                let _ = events.send(AppEvent::StatusChanged);
+                let started = std::time::Instant::now();
+                let mut retry_now = false;
+                loop {
+                    if stop.load(Ordering::SeqCst) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    if let Ok(Some(code)) = child.try_wait() {
+                        // Let the reader finish, so the last lines are in.
+                        if let Some(t) = stderr_done.take() {
+                            let _ = t.join();
+                        }
+                        if capture == ffmpeg::Capture::Duplication
+                            && duplication_refused.load(Ordering::SeqCst)
+                            && monitor.hmonitor != 0
+                        {
+                            // First try what other clippers do: run ffmpeg on the
+                            // power-saving GPU, the one a laptop's screen is
+                            // wired to. Retry if this ffmpeg started before
+                            // that choice was made (for any screen).
+                            if power_saving_set_at().is_some_and(|at| started < at) {
+                                paths::log(format!(
+                                    "[{tag}] Desktop Duplication refused this screen; trying again with ffmpeg on the power-saving GPU"
+                                ));
+                                retry_now = true;
+                                break;
+                            }
+                            paths::log(format!(
+                                "[{tag}] Desktop Duplication isn't supported on this screen; switching to Windows Graphics Capture"
+                            ));
+                            capture = ffmpeg::Capture::Graphics;
+                            NEEDS_GRAPHICS_CAPTURE.lock().push(monitor.device_name.clone());
+                            retry_now = true;
+                            break;
+                        }
+                        let msg = last_err.lock().clone();
+                        let msg = if msg.is_empty() { format!("ffmpeg exited ({code})") } else { msg };
+                        paths::log(format!("[{tag}] ffmpeg exited ({code}): {msg}"));
+                        *status.lock() = RecStatus::Error(msg);
+                        let _ = events.send(AppEvent::StatusChanged);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                drop(feeds);
+                if retry_now {
+                    continue;
+                }
+                // Back off if it keeps failing quickly (e.g. monitor unplugged).
+                if started.elapsed() < Duration::from_secs(10) {
+                    failures += 1;
+                } else {
+                    failures = 0;
+                }
+                let wait = Duration::from_secs((2u64 << failures.min(4)).min(30));
+                let until = std::time::Instant::now() + wait;
+                while std::time::Instant::now() < until && !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        })
+        .expect("spawn recorder thread");
+}

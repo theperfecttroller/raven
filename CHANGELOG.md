@@ -1,0 +1,45 @@
+# Changelog
+
+What changed in each version of Raven. Raven shows the new entries the first
+time it starts after an update. Each version is a `## <version>` heading with
+one `- ` line per change.
+
+## 0.9.2
+
+- **Raven is open source:** the code is on GitHub under the MIT license.
+- **What's new:** after an update, Raven shows what changed (like this). Settings → App → "What's new" shows it again.
+- **Updates from GitHub:** Raven now updates from its GitHub releases, so it no longer needs an upload server for that.
+- **Advanced settings:** the encoder, uploads and the log folder moved to a foldable Advanced section at the bottom of Settings.
+- **Run your own clip host:** Settings → Advanced → Uploads links to the guide for setting one up.
+- If the settings file gets damaged, Raven now keeps a copy of it instead of quietly starting over.
+- **No more yellow border on two-GPU laptops:** when Windows won't let Raven record the laptop's screen directly, Raven now sets its recorder to the power-saving GPU (like other clippers do) instead of switching to the capture method that shows a yellow border on Windows 10.
+
+## 0.9.1
+
+- When the clip sound plays, the log now says which speakers or headphones it went to and how loud they were set, to help track down a silent clip sound.
+
+## 0.9.0
+
+- **Import from Medal:** Settings → Import finds your Medal clips and adds them without moving or copying them. Pick which Medal albums come along; they're matched to Raven albums by name.
+- The Games & apps list in the sidebar folds away, and big libraries scroll smoothly.
+- **Safer updates:** if a new version fails to start, Raven puts the previous one back by itself.
+- A warning when the clips drive is almost full, before recording starts failing.
+- "Open log folder" in Settings.
+- Shared clip pages are hidden from search engines.
+
+## 0.1.4
+
+- **Keep forever:** on a clip's page, keep its share link up for good instead of letting it expire after 7 days.
+
+## 0.1.3
+
+- **Updates:** Settings → App → "Check for updates", and updates that install themselves while you're away from the PC.
+
+## 0.1.2
+
+- Recording works on the built-in screen of laptops with two GPUs.
+
+## 0.1.1
+
+- **Share as a link:** upload a clip and get a link that plays in the browser and embeds in Discord.
+- First release zip, with ffmpeg included.

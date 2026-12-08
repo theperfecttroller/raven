@@ -1,0 +1,30 @@
+{
+  // Raven's clip host: stores uploaded clips in R2 and serves share links.
+  //
+  // To run your own, copy this file to wrangler.local.jsonc (git ignores it),
+  // fill in your KV namespace id below, and deploy with
+  //   npx wrangler deploy -c wrangler.local.jsonc
+  // keys.ps1 and package.ps1 use wrangler.local.jsonc by themselves when it exists.
+  "name": "raven-clips",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  // Serves the host at https://raven-clips.<your-subdomain>.workers.dev.
+  "workers_dev": true,
+  // Optional: also serve it on a domain of yours that's on Cloudflare, e.g.
+  // "routes": [{ "pattern": "clips.example.com", "custom_domain": true }],
+  "observability": { "enabled": true },
+  // Hourly cleanup: deletes clips whose time is up (kept clips stay).
+  "triggers": { "crons": ["17 * * * *"] },
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "raven-clips" }],
+  // Upload keys: "key:<sha256 of the key>" -> the person's name. Managed with keys.ps1.
+  // Also "life:<clip id>": clips someone chose to keep (or let expire again).
+  // The id comes from: npx wrangler kv namespace create raven-upload-keys
+  "kv_namespaces": [{ "binding": "KEYS", "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID" }],
+  "vars": {
+    // Uploads are refused once the bucket holds this many GB (protects against a leaked key).
+    "STORAGE_CAP_GB": "100",
+    // Days a clip lasts unless it's kept. The hourly cleanup deletes them; the
+    // bucket's own lifecycle rule only clears out unfinished uploads.
+    "LIFETIME_DAYS": "7"
+  }
+}

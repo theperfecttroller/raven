@@ -1,0 +1,218 @@
+//! User settings, persisted as JSON in %APPDATA%\Raven\settings.json.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use crate::hotkey::Hotkey;
+use crate::paths;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncoderChoice {
+    Auto,
+    Nvenc,
+    MediaFoundation,
+    X264,
+}
+
+impl EncoderChoice {
+    pub const ALL: [EncoderChoice; 4] = [Self::Auto, Self::Nvenc, Self::MediaFoundation, Self::X264];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Nvenc => "NVENC",
+            Self::MediaFoundation => "Media Foundation",
+            Self::X264 => "x264 (CPU)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quality {
+    Low,
+    Medium,
+    High,
+    Ultra,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 4] = [Self::Low, Self::Medium, Self::High, Self::Ultra];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolution {
+    Native,
+    P1440,
+    P1080,
+    P720,
+}
+
+impl Resolution {
+    pub const ALL: [Resolution; 4] = [Self::Native, Self::P1440, Self::P1080, Self::P720];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::P1440 => "1440p",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+        }
+    }
+    pub fn height(self) -> Option<u32> {
+        match self {
+            Self::Native => None,
+            Self::P1440 => Some(1440),
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MonitorSettings {
+    /// DXGI device name, e.g. `\\.\DISPLAY1`.
+    pub device_name: String,
+    pub enabled: bool,
+    pub hotkey: Option<Hotkey>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub clips_dir: PathBuf,
+    /// Length of each saved clip, in seconds.
+    pub clip_secs: u32,
+    pub fps: u32,
+    pub quality: Quality,
+    pub encoder: EncoderChoice,
+    pub resolution: Resolution,
+    pub draw_mouse: bool,
+    pub record_system_audio: bool,
+    /// Record Discord on its own track instead of inside System.
+    pub separate_discord: bool,
+    pub record_mic: bool,
+    /// cpal device name; `None` uses the default microphone.
+    pub mic_device: Option<String>,
+    pub monitors: Vec<MonitorSettings>,
+    /// Saves a clip of every screen at once.
+    pub all_screens_hotkey: Option<Hotkey>,
+    pub auto_cleanup: bool,
+    pub max_library_gb: f64,
+    pub start_with_windows: bool,
+    pub start_minimized: bool,
+    pub close_to_tray: bool,
+    pub sound_on_clip: bool,
+    /// The user's own clip sound (any audio file); `None` = built-in.
+    pub clip_sound: Option<PathBuf>,
+    /// Raven clip host to upload to (see upload-worker/), e.g.
+    /// https://raven-clips.example.workers.dev. Empty = uploads are off.
+    pub upload_server: String,
+    /// Personal upload key from whoever runs the clip host.
+    pub upload_key: String,
+    /// Check for new Raven versions in the background and install them
+    /// (from GitHub, or the upload server if it has them).
+    pub auto_update: bool,
+    /// The sidebar's "Games & apps" list is folded away.
+    pub games_collapsed: bool,
+    /// Settings → Advanced is unfolded.
+    pub advanced_open: bool,
+    /// The newest version whose changes were shown (empty before the first
+    /// version that tracks it). A newer running version shows its changelog.
+    pub last_seen_version: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            clips_dir: dirs::video_dir()
+                .unwrap_or_else(|| PathBuf::from("C:\\"))
+                .join("Raven"),
+            clip_secs: 30,
+            fps: 60,
+            quality: Quality::High,
+            encoder: EncoderChoice::Auto,
+            resolution: Resolution::Native,
+            draw_mouse: true,
+            record_system_audio: true,
+            separate_discord: true,
+            record_mic: true,
+            mic_device: None,
+            monitors: Vec::new(),
+            all_screens_hotkey: None,
+            auto_cleanup: false,
+            max_library_gb: 50.0,
+            start_with_windows: false,
+            start_minimized: true,
+            close_to_tray: true,
+            sound_on_clip: true,
+            clip_sound: None,
+            upload_server: String::new(),
+            upload_key: String::new(),
+            auto_update: true,
+            games_collapsed: false,
+            advanced_open: false,
+            last_seen_version: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let path = paths::settings_file();
+        let Ok(text) = std::fs::read_to_string(&path) else { return Self::default() };
+        // Tolerate a UTF-8 BOM (Notepad / PowerShell 5 add one).
+        match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+            Ok(settings) => settings,
+            Err(e) => {
+                // Starting over would save the defaults on top of it: keep the
+                // broken file so nothing is lost and it can be fixed by hand.
+                let kept = path.with_extension("broken.json");
+                let _ = std::fs::copy(&path, &kept);
+                paths::log(format!("settings.json couldn't be read ({e}); starting with defaults, the old file is in {}", kept.display()));
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self) {
+        let path = paths::settings_file();
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    /// Make sure every connected monitor has an entry, assigning default hotkeys
+    /// (F8, F9, F10, ...) to monitors seen for the first time.
+    pub fn sync_monitors(&mut self, monitors: &[crate::monitors::Monitor]) {
+        for (i, m) in monitors.iter().enumerate() {
+            if !self.monitors.iter().any(|s| s.device_name == m.device_name) {
+                let used: Vec<Hotkey> = self.monitors.iter().filter_map(|s| s.hotkey).collect();
+                let hotkey = (0..12u32)
+                    .map(|k| Hotkey::key(0x77 + ((i as u32 + k) % 5))) // VK_F8..VK_F12
+                    .find(|h| !used.contains(h));
+                self.monitors.push(MonitorSettings {
+                    device_name: m.device_name.clone(),
+                    enabled: true,
+                    hotkey,
+                });
+            }
+        }
+    }
+
+    pub fn monitor(&self, device_name: &str) -> Option<&MonitorSettings> {
+        self.monitors.iter().find(|m| m.device_name == device_name)
+    }
+
+    pub fn monitor_mut(&mut self, device_name: &str) -> Option<&mut MonitorSettings> {
+        self.monitors.iter_mut().find(|m| m.device_name == device_name)
+    }
+}

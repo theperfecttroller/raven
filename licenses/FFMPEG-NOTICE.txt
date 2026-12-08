@@ -1,0 +1,29 @@
+FFmpeg in Raven releases
+========================
+
+Raven's release zip includes bin\ffmpeg.exe, an unmodified FFmpeg build that
+Raven runs as a separate program to record, cut and export clips.
+
+  Version:  {FFMPEG_VERSION}
+  Build:    "essentials" build by Gyan Doshi, https://www.gyan.dev/ffmpeg/builds/
+
+FFmpeg is free software, licensed under the GNU General Public License,
+version 3 or later (this build is configured with --enable-gpl
+--enable-version3). The full license text is in GPL-3.0.txt next to this
+file.
+
+    ffmpeg is distributed in the hope that it will be useful, but WITHOUT ANY
+    WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+    FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
+    details.
+
+Source code
+-----------
+  FFmpeg:              {FFMPEG_SOURCE}
+  The build and the    https://www.gyan.dev/ffmpeg/builds/
+  libraries it uses:   (the build page lists every included library and links
+                       to its source)
+
+The exact build configuration (output of `ffmpeg -version`) follows.
+
+{FFMPEG_CONFIGURATION}

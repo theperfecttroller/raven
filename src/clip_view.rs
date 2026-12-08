@@ -1,0 +1,1230 @@
+//! Clip detail page: player, trim, and metadata (title, game, tags, albums).
+
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::button::*;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_kit::component::*;
+use gpui_kit::*;
+use crate::widgets::*;
+use gpui_kit::prelude::FluentBuilder as _;
+
+use crate::config::Settings;
+use crate::ffmpeg::{self, Encoder};
+use crate::library::{Album, Clip, Library};
+use crate::player::{MediaInfo, ScrubCache, Session, StillWorker};
+use crate::shell;
+use crate::upload;
+use crate::ui::{fmt_duration, fmt_size};
+
+pub enum ClipViewEvent {
+    Close,
+    Changed,
+    /// The clip was moved to Raven's trash.
+    Deleted(i64),
+    Open(i64),
+    /// The player entered (true) or left (false) fullscreen.
+    Fullscreen(bool),
+}
+
+impl EventEmitter<ClipViewEvent> for ClipView {}
+
+pub struct ClipView {
+    clip: Clip,
+    library: Arc<Mutex<Library>>,
+    albums: Vec<Album>,
+    settings: Settings,
+    encoder: Option<Encoder>,
+    info: MediaInfo,
+    /// False until the background probe has filled in info.
+    ready: bool,
+    /// Play was pressed before the probe finished.
+    play_when_ready: bool,
+    session: Option<Session>,
+    /// Decodes exact still frames while paused / scrubbing.
+    stills: Option<StillWorker>,
+    /// Low-res keyframes shown instantly while the seek bar is dragged.
+    scrub_cache: Option<Arc<ScrubCache>>,
+    /// Position the exact frame was last requested for.
+    want_still: Option<f64>,
+    /// Timestamp of the picture currently on screen.
+    shown_pts: f64,
+    /// Playback was paused by grabbing the seek bar; resume on release.
+    resume_after_scrub: bool,
+    frame: Option<Arc<RenderImage>>,
+    old_frames: Vec<Arc<RenderImage>>,
+    playing: bool,
+    position: f64,
+    scrubbing: bool,
+    seek: Entity<SliderState>,
+    trim: Entity<SliderState>,
+    tracks_on: Vec<bool>,
+    /// Per-track volume in percent (0–200), one slider per audio track.
+    track_vol: Vec<Entity<SliderState>>,
+    title_input: Entity<InputState>,
+    app_input: Entity<InputState>,
+    tag_input: Entity<InputState>,
+    busy: Option<String>,
+    /// Video fills the screen; the rest of the editor is hidden.
+    fullscreen: bool,
+    /// Fullscreen controls stay visible until this time (while playing).
+    controls_until: Instant,
+    controls_shown: bool,
+    /// Receives keys (Esc, Space, arrows) in fullscreen.
+    focus: FocusHandle,
+    /// Watches a running upload of this clip (see `upload.rs`).
+    upload_poll: Option<Task<()>>,
+    deleting_upload: bool,
+    /// "Keep forever" / "Let it expire" is waiting for the host.
+    keeping_upload: bool,
+    _tasks: Vec<Task<()>>,
+}
+
+/// How long fullscreen controls stay up after the mouse stops moving.
+const CONTROLS_HIDE_AFTER: Duration = Duration::from_millis(2500);
+
+impl ClipView {
+    pub fn new(
+        clip: Clip,
+        library: Arc<Mutex<Library>>,
+        albums: Vec<Album>,
+        settings: Settings,
+        encoder: Option<Encoder>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Open instantly with what the library already knows; the probe (track
+        // names, exact size) runs in the background and fills in the rest.
+        let info = MediaInfo::placeholder(&clip.path, clip.duration);
+        let dur = info.duration.max(0.1) as f32;
+        let seek = cx.new(|_| SliderState::new().min(0.0).max(dur).step(0.05).default_value(0.0));
+        let trim = cx.new(|_| {
+            SliderState::new().min(0.0).max(dur).step(0.05).default_value(SliderValue::Range(0.0, dur))
+        });
+        let title_input = cx.new(|cx| InputState::new(window, cx).default_value(clip.title.clone()));
+        let app_input = cx.new(|cx| InputState::new(window, cx).default_value(clip.app.clone()));
+        let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a tag and press Enter"));
+
+        cx.subscribe_in(&seek, window, |this, _, ev: &SliderEvent, window, cx| match ev {
+            SliderEvent::Change(v) => {
+                if this.playing {
+                    this.pause(cx);
+                    this.resume_after_scrub = true;
+                }
+                this.scrubbing = true;
+                this.position = v.start() as f64;
+                this.show_still(this.position, window, cx);
+                cx.notify();
+            }
+            SliderEvent::Release(v) => {
+                this.scrubbing = false;
+                this.seek_to(v.start() as f64, window, cx);
+                if std::mem::take(&mut this.resume_after_scrub) {
+                    this.play(cx);
+                }
+            }
+        })
+        .detach();
+        cx.subscribe_in(&title_input, window, |this, state, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let v = state.read(cx).value().trim().to_string();
+                if !v.is_empty() && v != this.clip.title {
+                    let _ = this.library.lock().set_title(this.clip.id, &v);
+                    this.clip.title = v;
+                    cx.emit(ClipViewEvent::Changed);
+                }
+            }
+        })
+        .detach();
+        cx.subscribe_in(&app_input, window, |this, state, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let v = state.read(cx).value().trim().to_string();
+                if !v.is_empty() && v != this.clip.app {
+                    let _ = this.library.lock().set_app(this.clip.id, &v);
+                    this.clip.app = v;
+                    cx.emit(ClipViewEvent::Changed);
+                }
+            }
+        })
+        .detach();
+        cx.subscribe_in(&tag_input, window, |this, state, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                let v = state.read(cx).value().trim().trim_start_matches('#').to_string();
+                if !v.is_empty() {
+                    let _ = this.library.lock().add_tag(this.clip.id, &v);
+                    if !this.clip.tags.iter().any(|t| t.eq_ignore_ascii_case(&v)) {
+                        this.clip.tags.push(v);
+                    }
+                    state.update(cx, |s, cx| s.set_value("", window, cx));
+                    cx.emit(ClipViewEvent::Changed);
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+
+        let tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                if this.update_in(cx, |this, window, cx| this.tick(window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let path = clip.path.clone();
+        let probe_job = cx.background_executor().spawn(async move { MediaInfo::probe(&path) });
+        let probe = cx.spawn_in(window, async move |this, cx| {
+            let info = probe_job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.tracks_on = vec![true; info.tracks.len()];
+                this.track_vol = (0..info.tracks.len())
+                    .map(|_| {
+                        let s = cx.new(|_| SliderState::new().min(0.0).max(200.0).step(5.0).default_value(100.0));
+                        cx.subscribe_in(&s, window, |this, _, ev: &SliderEvent, _, cx| {
+                            // Live label while dragging; the player picks up the
+                            // new mix when the handle is let go.
+                            if matches!(ev, SliderEvent::Release(_)) && this.playing {
+                                this.pause(cx);
+                                this.play(cx);
+                            }
+                            cx.notify();
+                        })
+                        .detach();
+                        s
+                    })
+                    .collect();
+                let still_size = if this.fullscreen { info.full } else { info.size };
+                this.stills = Some(StillWorker::new(&info.path, still_size));
+                this.scrub_cache = Some(ScrubCache::build(&info.path, info.duration, info.size));
+                this.info = info;
+                this.ready = true;
+                if this.play_when_ready {
+                    this.play(cx);
+                } else {
+                    this.show_still(this.position, window, cx);
+                }
+                cx.notify();
+            });
+        });
+
+        let tracks_on = Vec::new();
+        let mut view = Self {
+            clip,
+            library,
+            albums,
+            settings,
+            encoder,
+            info,
+            ready: false,
+            play_when_ready: false,
+            session: None,
+            stills: None,
+            scrub_cache: None,
+            want_still: None,
+            shown_pts: f64::NAN,
+            resume_after_scrub: false,
+            frame: None,
+            old_frames: Vec::new(),
+            playing: false,
+            position: 0.0,
+            scrubbing: false,
+            seek,
+            trim,
+            tracks_on,
+            track_vol: Vec::new(),
+            title_input,
+            app_input,
+            tag_input,
+            busy: None,
+            fullscreen: false,
+            controls_until: Instant::now(),
+            controls_shown: true,
+            focus: cx.focus_handle(),
+            upload_poll: None,
+            deleting_upload: false,
+            keeping_upload: false,
+            _tasks: vec![tick, probe],
+        };
+        // An upload started earlier may still be running, or have finished
+        // while this clip was closed.
+        match upload::state(view.clip.id) {
+            Some(upload::State::Running { .. }) => view.watch_upload(window, cx),
+            Some(_) => {
+                upload::take_finished(view.clip.id);
+            }
+            None => {}
+        }
+        // Arrow keys and Space work straight away.
+        view.focus.focus(window, cx);
+        view
+    }
+
+    /// Effective volume of every track (muted = 0.0, 1.0 = unchanged).
+    fn track_volumes(&self, cx: &App) -> Vec<f32> {
+        (0..self.info.tracks.len())
+            .map(|i| {
+                let on = self.tracks_on.get(i).copied().unwrap_or(true);
+                let pct = self.track_vol.get(i).map(|s| s.read(cx).value().start()).unwrap_or(100.0);
+                if on { pct / 100.0 } else { 0.0 }
+            })
+            .collect()
+    }
+
+    /// Audible tracks for the player, with their volumes.
+    fn playback_tracks(&self, cx: &App) -> Vec<(usize, f32)> {
+        self.track_volumes(cx).into_iter().enumerate().filter(|(_, v)| *v > 0.001).collect()
+    }
+
+    fn trim_range(&self, cx: &App) -> (f64, f64) {
+        let v = self.trim.read(cx).value();
+        (v.start() as f64, v.end() as f64)
+    }
+
+    fn play(&mut self, cx: &mut Context<Self>) {
+        if !self.ready {
+            self.play_when_ready = true;
+            return;
+        }
+        let (start, end) = self.trim_range(cx);
+        if self.position < start || self.position >= end - 0.05 {
+            self.position = start;
+        }
+        self.want_still = None;
+        self.session = Session::start(&self.info.path, self.position, self.play_size(), &self.playback_tracks(cx)).ok();
+        self.playing = self.session.is_some();
+        cx.notify();
+    }
+
+    fn pause(&mut self, cx: &mut Context<Self>) {
+        self.play_when_ready = false;
+        if let Some(s) = &self.session {
+            self.position = s.position();
+        }
+        self.session = None;
+        self.playing = false;
+        cx.notify();
+    }
+
+    fn seek_to(&mut self, pos: f64, window: &mut Window, cx: &mut Context<Self>) {
+        self.position = pos.clamp(0.0, self.info.duration);
+        if self.playing {
+            self.session = None;
+            self.play(cx);
+        } else {
+            self.show_still(self.position, window, cx);
+        }
+    }
+
+    fn show_still(&mut self, pos: f64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.playing || !self.ready {
+            return;
+        }
+        if let Some(w) = &self.stills {
+            w.request(pos);
+            self.want_still = Some(pos);
+        }
+        // While dragging, show the nearest cached keyframe right away; the
+        // exact frame replaces it once the worker catches up.
+        if self.scrubbing {
+            if let Some(f) = self.scrub_cache.as_ref().and_then(|c| c.nearest(pos)) {
+                if f.pts != self.shown_pts {
+                    self.set_frame(f, window);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Decode size: native-ish in fullscreen, preview size otherwise.
+    fn play_size(&self) -> (u32, u32) {
+        if self.fullscreen { self.info.full } else { self.info.size }
+    }
+
+    pub fn set_fullscreen(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fullscreen == on {
+            return;
+        }
+        self.fullscreen = on;
+        self.poke_controls(cx);
+        if on {
+            self.focus.focus(window, cx);
+        }
+        // Re-decode at the new size so fullscreen isn't an upscaled preview.
+        if self.ready {
+            self.stills = Some(StillWorker::new(&self.info.path, self.play_size()));
+            if self.playing {
+                self.pause(cx);
+                self.play(cx);
+            } else {
+                self.show_still(self.position, window, cx);
+            }
+        }
+        cx.emit(ClipViewEvent::Fullscreen(on));
+        cx.notify();
+    }
+
+    /// Show the fullscreen controls (they hide again after a pause in mouse movement).
+    fn poke_controls(&mut self, cx: &mut Context<Self>) {
+        self.controls_until = Instant::now() + CONTROLS_HIDE_AFTER;
+        if !self.controls_shown {
+            self.controls_shown = true;
+            cx.notify();
+        }
+    }
+
+    fn seek_by(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let pos = (self.position + delta).clamp(0.0, self.info.duration);
+        self.seek.update(cx, |s, cx| s.set_value(pos as f32, window, cx));
+        self.seek_to(pos, window, cx);
+        self.poke_controls(cx);
+        cx.notify();
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.playing || self.play_when_ready {
+            self.pause(cx)
+        } else {
+            self.play(cx)
+        }
+    }
+
+    /// Click the video to play/pause; double-click toggles fullscreen (the
+    /// double-click's first click already toggled play, so undo that).
+    fn video_clicked(&mut self, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.toggle_play(cx);
+        if ev.click_count() == 2 {
+            let on = !self.fullscreen;
+            self.set_fullscreen(on, window, cx);
+        }
+        self.poke_controls(cx);
+    }
+
+    /// The video alone, filling the window, with controls that fade out while playing.
+    fn render_fullscreen(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let dur = self.info.duration;
+        let show_controls = self.controls_shown || !self.playing;
+        div()
+            .id("clip-fullscreen")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .bg(gpui_kit::black())
+            .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_move(cx.listener(|this, _, _, cx| this.poke_controls(cx)))
+            .child(
+                div()
+                    .id("video-full")
+                    .size_full()
+                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| this.video_clicked(ev, window, cx)))
+                    .when_some(self.frame.clone(), |d, f| d.child(img(ImageSource::Render(f)).size_full().object_fit(ObjectFit::Contain))),
+            )
+            .when(show_controls, |d| {
+                d.child(
+                    h_flex()
+                        .id("fs-controls")
+                        // Without this the video underneath also gets the click
+                        // and toggles play straight back.
+                        .occlude()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .px_5()
+                        .py_4()
+                        .gap_3()
+                        .items_center()
+                        .bg(gpui_kit::black().opacity(0.65))
+                        .text_color(gpui_kit::white())
+                        .child(
+                            button("fs-play")
+                                .icon(if self.playing || self.play_when_ready { IconName::Pause } else { IconName::Play })
+                                .primary()
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
+                        )
+                        .child(div().text_sm().w(px(90.)).child(format!("{} / {}", fmt_duration(self.position), fmt_duration(dur))))
+                        .child(div().flex_1().child(Slider::new(&self.seek)))
+                        .child(
+                            button("fs-exit")
+                                .icon(IconName::Minimize)
+                                .ghost()
+                                .small()
+                                .tooltip("Exit fullscreen (Esc)")
+                                .on_click(cx.listener(|this, _, window, cx| this.set_fullscreen(false, window, cx))),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Player shortcuts. Outside fullscreen they only apply while the player
+    /// itself has focus, so typing in the title or tag boxes is left alone.
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.fullscreen && !self.focus.is_focused(window) {
+            return;
+        }
+        let m = &ev.keystroke.modifiers;
+        if m.control || m.alt || m.platform {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "escape" if self.fullscreen => self.set_fullscreen(false, window, cx),
+            "f" => {
+                let on = !self.fullscreen;
+                self.set_fullscreen(on, window, cx);
+            }
+            "space" => {
+                self.toggle_play(cx);
+                self.poke_controls(cx);
+            }
+            "left" => self.seek_by(-5.0, window, cx),
+            "right" => self.seek_by(5.0, window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Stop every ffmpeg reading the clip so the file can be replaced or deleted.
+    fn release_file(&mut self) {
+        self.session = None;
+        self.stills = None;
+        self.scrub_cache = None;
+        self.want_still = None;
+    }
+
+    fn set_frame(&mut self, f: crate::player::VideoFrame, window: &mut Window) {
+        self.shown_pts = f.pts;
+        let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.data) else { return };
+        let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+        if let Some(old) = self.frame.replace(img) {
+            self.old_frames.push(old);
+        }
+        // Free GPU textures of frames that are no longer on screen (keep the
+        // last one for a frame in case it's still being presented).
+        while self.old_frames.len() > 1 {
+            let old = self.old_frames.remove(0);
+            let _ = window.drop_image(old);
+        }
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fullscreen && self.controls_shown && self.playing && !self.scrubbing && Instant::now() >= self.controls_until {
+            self.controls_shown = false;
+            cx.notify();
+        }
+        if let Some(f) = self.stills.as_ref().and_then(|w| w.poll()) {
+            // Use it if it's the frame we asked for, or (mid-drag) if it's
+            // closer to the playhead than what's on screen now.
+            let wanted = self.want_still.is_some_and(|p| p == f.pts);
+            let closer = self.scrubbing && (f.pts - self.position).abs() < (self.shown_pts - self.position).abs();
+            if !self.playing && (wanted || closer || self.shown_pts.is_nan()) {
+                if wanted {
+                    self.want_still = None;
+                }
+                self.set_frame(f, window);
+                cx.notify();
+            }
+        }
+        let Some(session) = &mut self.session else { return };
+        let mut changed = false;
+        if let Some(f) = session.poll_frame() {
+            self.set_frame(f, window);
+            changed = true;
+        }
+        let pos = self.session.as_ref().map(|s| s.position()).unwrap_or(self.position);
+        let (_, end) = self.trim_range(cx);
+        let done = self.session.as_ref().map(|s| s.finished()).unwrap_or(false);
+        if (pos - self.position).abs() > 0.05 {
+            self.position = pos;
+            changed = true;
+            if !self.scrubbing {
+                self.seek.update(cx, |s, cx| s.set_value(pos as f32, window, cx));
+            }
+        }
+        if pos >= end - 0.03 || done {
+            self.position = end.min(self.info.duration);
+            self.session = None;
+            self.playing = false;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn toggle_track(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(t) = self.tracks_on.get_mut(i) {
+            *t = !*t;
+        }
+        if self.playing {
+            self.pause(cx);
+            self.play(cx);
+        }
+        cx.notify();
+    }
+
+    /// Save the trim and/or track volumes, as a new clip or over the original.
+    fn save_edit(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (start, end) = self.trim_range(cx);
+        if end - start < 0.5 {
+            window.push_notification(Notification::warning("Pick a trim range of at least half a second."), cx);
+            return;
+        }
+        let trimmed = !(start <= 0.05 && end >= self.info.duration - 0.05);
+        let volumes = self.track_volumes(cx);
+        let remixed = volumes.iter().any(|v| (v - 1.0).abs() > 0.001);
+        if !trimmed && !remixed {
+            window.push_notification(
+                Notification::info("Nothing to save yet: move the trim handles or change a track's volume."),
+                cx,
+            );
+            return;
+        }
+        let range = trimmed.then_some((start, end));
+        let mix: Option<Vec<ffmpeg::TrackMix>> = remixed.then(|| {
+            self.info.tracks.iter().zip(&volumes).map(|(n, v)| ffmpeg::TrackMix { name: n.clone(), volume: *v }).collect()
+        });
+        let suffix = if trimmed { "trim" } else { "edit" };
+        self.pause(cx);
+        self.release_file();
+        self.busy = Some("Saving…".into());
+        cx.notify();
+        let src = self.clip.path.clone();
+        let id = self.clip.id;
+        let library = self.library.clone();
+        let quality = self.settings.quality;
+        let encoder_choice = self.settings.encoder;
+        let encoder = self.encoder;
+        let job = cx.background_executor().spawn(async move {
+            let encoder = encoder.unwrap_or_else(|| ffmpeg::resolve_encoder(encoder_choice));
+            let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let dir = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            if replace {
+                let tmp = dir.join(format!("{stem}.edit-tmp.mp4"));
+                ffmpeg::export(&src, &tmp, range, mix.as_deref(), encoder, quality)?;
+                // Give the old file to the Recycle Bin rather than deleting it.
+                shell::recycle(&src)?;
+                std::fs::rename(&tmp, &src)?;
+                library.lock().refresh_clip(id)?;
+                Ok::<Option<i64>, anyhow::Error>(None)
+            } else {
+                let mut out = dir.join(format!("{stem} ({suffix}).mp4"));
+                let mut n = 2;
+                while out.exists() {
+                    out = dir.join(format!("{stem} ({suffix} {n}).mp4"));
+                    n += 1;
+                }
+                ffmpeg::export(&src, &out, range, mix.as_deref(), encoder, quality)?;
+                let new_id = library.lock().add_derived(id, &out)?;
+                Ok(Some(new_id))
+            }
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match result {
+                    Ok(Some(new_id)) => {
+                        window.push_notification(Notification::success("Saved as a new clip"), cx);
+                        cx.emit(ClipViewEvent::Open(new_id));
+                    }
+                    Ok(None) => {
+                        window.push_notification(Notification::success("Clip saved. The original is in the Recycle Bin."), cx);
+                        cx.emit(ClipViewEvent::Open(this.clip.id));
+                    }
+                    Err(e) => {
+                        window.push_notification(Notification::error(format!("Saving failed: {e}")), cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    fn start_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = &self.settings;
+        match upload::start(&self.clip, &s.upload_server, &s.upload_key, self.library.clone()) {
+            Ok(()) => self.watch_upload(window, cx),
+            Err(e) => window.push_notification(Notification::warning(e.to_string()), cx),
+        }
+        cx.notify();
+    }
+
+    /// Redraw the progress while this clip uploads, then copy the link.
+    fn watch_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.clip.id;
+        self.upload_poll = Some(cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let finished = upload::take_finished(id);
+            let more = this.update_in(cx, |this, window, cx| {
+                match finished {
+                    None => return true,
+                    Some(upload::State::Done(up)) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(up.url.clone()));
+                        this.clip.upload = Some(up);
+                        window.push_notification(Notification::success("Uploaded. The link is copied."), cx);
+                        cx.emit(ClipViewEvent::Changed);
+                    }
+                    Some(upload::State::Failed(msg)) => {
+                        window.push_notification(Notification::error(format!("Upload failed: {msg}")), cx);
+                    }
+                    Some(_) => window.push_notification(Notification::info("Upload cancelled"), cx),
+                }
+                cx.notify();
+                false
+            });
+            if let Ok(true) = more {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            } else {
+                break;
+            }
+        }));
+    }
+
+    fn delete_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(up) = self.clip.upload.clone() else { return };
+        self.deleting_upload = true;
+        cx.notify();
+        let job = cx.background_executor().spawn(async move { upload::delete(&up) });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.deleting_upload = false;
+                match result {
+                    Ok(()) => {
+                        let _ = this.library.lock().set_upload(this.clip.id, None);
+                        this.clip.upload = None;
+                        window.push_notification(Notification::success("Upload deleted. The link no longer works."), cx);
+                        cx.emit(ClipViewEvent::Changed);
+                    }
+                    Err(e) => window.push_notification(Notification::error(format!("Couldn't delete the upload: {e}")), cx),
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    /// Keep the uploaded clip for good, or let it expire again.
+    fn set_upload_kept(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(up) = self.clip.upload.clone() else { return };
+        self.keeping_upload = true;
+        cx.notify();
+        let job = cx.background_executor().spawn({
+            let up = up.clone();
+            async move { upload::set_kept(&up, keep) }
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.keeping_upload = false;
+                match result {
+                    Ok(expires_at) => {
+                        let up = crate::library::Upload { expires_at, ..up };
+                        let _ = this.library.lock().set_upload(this.clip.id, Some(&up));
+                        this.clip.upload = Some(up);
+                        let msg = if keep {
+                            "This link will stay up for good."
+                        } else {
+                            "The link expires again, 7 days from now."
+                        };
+                        window.push_notification(Notification::success(msg), cx);
+                        cx.emit(ClipViewEvent::Changed);
+                    }
+                    Err(e) => window.push_notification(Notification::error(format!("Couldn't change that: {e}")), cx),
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    fn render_upload(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let muted = |t: String| div().text_xs().text_color(theme.muted_foreground).child(t);
+        let col = v_flex()
+            .gap_1()
+            .child(div().text_xs().font_semibold().text_color(theme.muted_foreground).child("SHARE"));
+
+        if let Some(upload::State::Running { sent, total }) = upload::state(self.clip.id) {
+            let frac = if total > 0 { (sent as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+            return col
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_sm().w(px(110.)).child(format!("Uploading… {:.0}%", frac * 100.0)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(theme.secondary)
+                                .child(div().h_full().rounded_full().bg(theme.primary).w(relative(frac))),
+                        )
+                        .child(button("cancel-upload").label("Cancel").ghost().xsmall().on_click(cx.listener(
+                            |this, _, _, cx| {
+                                upload::cancel(this.clip.id);
+                                cx.notify();
+                            },
+                        ))),
+                )
+                .child(muted(format!("{} of {}", fmt_size(sent), fmt_size(total))))
+                .into_any_element();
+        }
+
+        if let Some(up) = self.clip.upload.clone().filter(|u| !u.expired()) {
+            let left = up.expires_at - chrono::Utc::now().timestamp();
+            let expires = if up.kept() {
+                "Kept forever: this link won't expire.".to_string()
+            } else if left < 3600 {
+                "The link expires within the hour.".to_string()
+            } else if left < 86400 {
+                format!("The link expires in {} hours.", left / 3600)
+            } else {
+                let days = (left + 86399) / 86400;
+                format!("The link expires in {days} day{}.", if days == 1 { "" } else { "s" })
+            };
+            let url = up.url.clone();
+            let url2 = up.url.clone();
+            return col
+                .child(
+                    div()
+                        .text_xs()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(up.url.clone()),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(button("copy-link").label("Copy link").icon(IconName::Copy).primary().small().on_click(
+                            cx.listener(move |_, _, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                                window.push_notification(Notification::success("Link copied"), cx);
+                            }),
+                        ))
+                        .child(button("open-link").icon(IconName::ExternalLink).ghost().small().tooltip("Open in browser").on_click(
+                            cx.listener(move |_, _, _, _| shell::open_default(std::path::Path::new(&url2))),
+                        ))
+                        .child(
+                            button("delete-upload")
+                                .label(if self.deleting_upload { "Deleting…" } else { "Delete upload" })
+                                .ghost()
+                                .small()
+                                .disabled(self.deleting_upload)
+                                .on_click(cx.listener(|this, _, window, cx| this.delete_upload(window, cx))),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(muted(expires))
+                        .child(
+                            button("keep-upload")
+                                .label(match (self.keeping_upload, up.kept()) {
+                                    (true, _) => "Saving…",
+                                    (false, false) => "Keep forever",
+                                    (false, true) => "Let it expire",
+                                })
+                                .when(!up.kept(), |b| b.icon(IconName::Star))
+                                .ghost()
+                                .xsmall()
+                                .disabled(self.keeping_upload)
+                                .tooltip(if up.kept() {
+                                    "Let the link expire again, 7 days from now"
+                                } else {
+                                    "Keep this link up for good instead of deleting it after 7 days"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let keep = !this.clip.upload.as_ref().is_some_and(|u| u.kept());
+                                    this.set_upload_kept(keep, window, cx)
+                                })),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let configured = !self.settings.upload_server.trim().is_empty() && !self.settings.upload_key.trim().is_empty();
+        col.child(
+            button("upload")
+                .label("Upload and copy link")
+                .icon(IconName::ArrowUp)
+                .outline()
+                .small()
+                .on_click(cx.listener(|this, _, window, cx| this.start_upload(window, cx))),
+        )
+        .when(!configured, |d| d.child(muted("Set up uploads in Settings → Advanced → Uploads first.".into())))
+        .when(configured && self.clip.upload.as_ref().is_some_and(|u| u.expired()), |d| {
+            d.child(muted("The last upload expired.".into()))
+        })
+        .into_any_element()
+    }
+
+    fn render_player(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (ts, te) = self.trim_range(cx);
+        let dur = self.info.duration;
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .id("video")
+                    .relative()
+                    .w_full()
+                    .h(px(440.))
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(gpui_kit::black())
+                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| this.video_clicked(ev, window, cx)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(self.frame.clone(), |d, f| d.child(img(ImageSource::Render(f)).size_full().object_fit(ObjectFit::Contain)))
+                    .when(self.frame.is_none(), |d| {
+                        d.when_some(self.clip.thumb.clone().filter(|p| p.exists()), |d, p| {
+                            d.child(img(p).size_full().object_fit(ObjectFit::Contain))
+                        })
+                    })
+                    .when_some(self.busy.clone(), |d, msg| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui_kit::black().opacity(0.6))
+                                .text_color(gpui_kit::white())
+                                .child(msg),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        button("play")
+                            .icon(if self.playing || self.play_when_ready { IconName::Pause } else { IconName::Play })
+                            .primary()
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.playing || this.play_when_ready {
+                                    this.pause(cx)
+                                } else {
+                                    this.play(cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .w(px(90.))
+                            .child(format!("{} / {}", fmt_duration(self.position), fmt_duration(dur))),
+                    )
+                    .child(div().flex_1().child(Slider::new(&self.seek)))
+                    .child(
+                        button("fullscreen")
+                            .icon(IconName::Maximize)
+                            .ghost()
+                            .small()
+                            .tooltip("Fullscreen (or double-click the video)")
+                            .on_click(cx.listener(|this, _, window, cx| this.set_fullscreen(true, window, cx))),
+                    ),
+            )
+            .when(!self.track_vol.is_empty(), |d| d.child(self.render_audio(cx)))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(div().text_sm().font_medium().child("Trim"))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(format!(
+                                "{} → {}  ({})",
+                                fmt_duration(ts),
+                                fmt_duration(te),
+                                fmt_duration(te - ts)
+                            ))),
+                    )
+                    .child(Slider::new(&self.trim))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(button("set-start").label("Start here").ghost().small().on_click(cx.listener(|this, _, window, cx| {
+                                let (_, e) = this.trim_range(cx);
+                                let p = this.position.min(e - 0.5).max(0.0) as f32;
+                                this.trim.update(cx, |s, cx| s.set_value(SliderValue::Range(p, e as f32), window, cx));
+                                cx.notify();
+                            })))
+                            .child(button("set-end").label("End here").ghost().small().on_click(cx.listener(|this, _, window, cx| {
+                                let (s0, _) = this.trim_range(cx);
+                                let p = this.position.max(s0 + 0.5).min(this.info.duration) as f32;
+                                this.trim.update(cx, |s, cx| s.set_value(SliderValue::Range(s0 as f32, p), window, cx));
+                                cx.notify();
+                            })))
+                            .child(div().flex_1())
+                            .child(
+                                button("trim-copy")
+                                    .label("Save as new clip")
+                                    .outline()
+                                    .small()
+                                    .disabled(self.busy.is_some())
+                                    .tooltip("Save the trim and audio volumes as a separate clip")
+                                    .on_click(cx.listener(|this, _, window, cx| this.save_edit(false, window, cx))),
+                            )
+                            .child(
+                                button("trim-replace")
+                                    .label("Replace original")
+                                    .primary()
+                                    .small()
+                                    .disabled(self.busy.is_some())
+                                    .tooltip("Save the trim and audio volumes over this clip (the old file goes to the Recycle Bin)")
+                                    .on_click(cx.listener(|this, _, window, cx| this.save_edit(true, window, cx))),
+                            ),
+                    ),
+            )
+    }
+
+    /// One row per audio track: mute button, name, volume slider, percentage.
+    fn render_audio(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let rows: Vec<AnyElement> = self
+            .info
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| {
+                let slider = self.track_vol.get(i)?.clone();
+                let on = self.tracks_on.get(i).copied().unwrap_or(true);
+                let pct = slider.read(cx).value().start();
+                Some(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            button(("track", i))
+                                .icon(Icon::empty().path(if on { crate::VOLUME_ICON } else { crate::MUTED_ICON }))
+                                .ghost()
+                                .small()
+                                .when(!on, |b| b.text_color(theme.muted_foreground))
+                                .tooltip(if on { "Mute" } else { "Unmute" })
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle_track(i, cx))),
+                        )
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .text_sm()
+                                .when(!on, |d| d.text_color(theme.muted_foreground))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(name.clone()),
+                        )
+                        .child(div().flex_1().when(!on, |d| d.opacity(0.4)).child(Slider::new(&slider)))
+                        .child(
+                            div()
+                                .w(px(48.))
+                                .text_sm()
+                                .text_right()
+                                .text_color(theme.muted_foreground)
+                                .child(if on { format!("{pct:.0}%") } else { "Muted".into() }),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect();
+        v_flex()
+            .gap_1()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(div().text_sm().font_medium().child("Audio"))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("Volumes are kept when you save")),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_details(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let clip = self.clip.clone();
+        let label = |t: &str| div().text_xs().font_semibold().text_color(theme.muted_foreground).child(t.to_string());
+        v_flex()
+            .w(px(300.))
+            .flex_none()
+            .gap_3()
+            .child(v_flex().gap_1().child(label("TITLE")).child(Input::new(&self.title_input).small()))
+            .child(v_flex().gap_1().child(label("GAME / APP")).child(Input::new(&self.app_input).small()))
+            .child(
+                div().text_xs().text_color(theme.muted_foreground).child(format!(
+                    "{} · {} · {} · {}",
+                    clip.created_local().format("%Y-%m-%d %H:%M"),
+                    fmt_duration(clip.duration),
+                    fmt_size(clip.size),
+                    clip.monitor
+                )),
+            )
+            .child(
+                checkbox("favorite")
+                    .label("Favorite")
+                    .checked(clip.favorite)
+                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                        let _ = this.library.lock().set_favorite(this.clip.id, *v);
+                        this.clip.favorite = *v;
+                        cx.emit(ClipViewEvent::Changed);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(label("TAGS"))
+                    .child(h_flex().flex_wrap().gap_1().children(clip.tags.iter().enumerate().map(|(i, t)| {
+                        let tag = t.clone();
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .pl_2()
+                            .rounded_full()
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .child(format!("# {t}"))
+                            .child(button(("rm-tag", i)).icon(IconName::Close).ghost().xsmall().on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let _ = this.library.lock().remove_tag(this.clip.id, &tag);
+                                    this.clip.tags.retain(|x| x != &tag);
+                                    cx.emit(ClipViewEvent::Changed);
+                                    cx.notify();
+                                },
+                            )))
+                    })))
+                    .child(Input::new(&self.tag_input).small()),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(label("ALBUMS"))
+                    .when(self.albums.is_empty(), |d| {
+                        d.child(div().text_xs().text_color(theme.muted_foreground).child("Create albums with + in the sidebar."))
+                    })
+                    .children(self.albums.clone().into_iter().map(|a| {
+                        let inside = clip.albums.contains(&a.id);
+                        checkbox(("album", a.id as usize)).label(a.name.clone()).checked(inside).on_click(cx.listener(
+                            move |this, v: &bool, _, cx| {
+                                let _ = this.library.lock().set_in_album(this.clip.id, a.id, *v);
+                                if *v {
+                                    this.clip.albums.push(a.id);
+                                } else {
+                                    this.clip.albums.retain(|x| *x != a.id);
+                                }
+                                cx.emit(ClipViewEvent::Changed);
+                                cx.notify();
+                            },
+                        ))
+                    })),
+            )
+            .child(
+                div().text_xs().text_color(theme.muted_foreground).child(if clip.is_kept() {
+                    "Auto-cleanup will keep this clip (favorite or in an album)."
+                } else {
+                    "Auto-cleanup may delete this clip when the library is full. Favorite it or add it to an album to keep it."
+                }),
+            )
+            .child(self.render_upload(cx))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .pt_2()
+                    .child(button("reveal").label("Show in Explorer").icon(IconName::FolderOpen).ghost().small().on_click(
+                        cx.listener(|this, _, _, _| shell::reveal_in_explorer(&this.clip.path)),
+                    ))
+                    .child(button("open-ext").label("Open in default player").icon(IconName::ExternalLink).ghost().small().on_click(
+                        cx.listener(|this, _, _, _| shell::open_default(&this.clip.path)),
+                    ))
+                    .child(button("delete").label("Delete clip").icon(Icon::empty().path(crate::TRASH_ICON)).ghost().small().on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.release_file();
+                            let trash = crate::paths::trash_dir(&this.settings.clips_dir);
+                            let result = this.library.lock().trash_clips(&[this.clip.id], &trash);
+                            match result {
+                                Ok(_) => cx.emit(ClipViewEvent::Deleted(this.clip.id)),
+                                Err(e) => window.push_notification(Notification::error(e.to_string()), cx),
+                            }
+                        },
+                    ))),
+            )
+    }
+}
+
+impl Render for ClipView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.fullscreen {
+            return self.render_fullscreen(cx);
+        }
+        div()
+            .id("clip-view")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+            v_flex()
+                .px_6()
+                .pb_6()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(button("back").icon(IconName::ArrowLeft).ghost().small().on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(ClipViewEvent::Close)),
+                        ))
+                        .child(div().text_lg().font_bold().overflow_hidden().text_ellipsis().whitespace_nowrap().child(self.clip.title.clone())),
+                )
+                .child(
+                    h_flex()
+                        .gap_6()
+                        .items_start()
+                        .child(
+                            // Clicking anywhere on the player gives it the keyboard
+                            // (Space, arrows, F).
+                            div()
+                                .flex_1()
+                                .min_w(px(400.))
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
+                                .child(self.render_player(cx)),
+                        )
+                        .child(self.render_details(cx)),
+                ),
+        )
+        .into_any_element()
+    }
+}
+
+impl Drop for ClipView {
+    fn drop(&mut self) {
+        self.release_file();
+    }
+}
