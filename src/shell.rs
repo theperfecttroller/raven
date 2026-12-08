@@ -356,37 +356,167 @@ fn pcm16_data(wav: &[u8]) -> Option<std::ops::Range<usize>> {
 }
 
 /// Play the clip sound without waiting for it to finish.
+///
+/// It goes out through its own audio stream on the default output device
+/// (the way Raven records), not Windows' one-call `PlaySound`, which on some
+/// PCs reports success but stays silent. `PlaySound` is only the fallback.
 pub fn play_clip_sound() {
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-    let (played, volume) = {
+    let (wav, volume) = {
         let mut sound = CLIP_SOUND.lock();
         if sound.ready.is_empty() {
             sound.rebuild();
         }
-        // With SND_MEMORY the "name" is a pointer to the WAV bytes. They stay
-        // put until the sound is changed, which stops playback first.
-        let played =
-            unsafe { PlaySoundW(PCWSTR(sound.ready.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
-        (played, sound.volume)
+        (sound.ready.clone(), sound.volume)
     };
-    let failed = (!played.as_bool()).then(windows::core::Error::from_win32);
-    // Where the sound went and how loud, in the log, so "I can't hear it"
-    // can be answered from there. Off the calling thread: it asks Windows'
-    // audio service, which can take a moment.
+    // Its own thread: the stream must stay open while it plays, and asking
+    // Windows' audio service for the log line can take a moment.
     std::thread::spawn(move || {
-        let mut line = match &failed {
-            Some(e) => format!("clip sound: Windows couldn't play it ({e})"),
-            None => "clip sound: played".to_string(),
+        let mut line = match start_sound_stream(&wav) {
+            Ok((stream, how, secs)) => {
+                log_clip_sound(format!("clip sound: played at {volume}% through {how}; {}", sound_output_report()));
+                std::thread::sleep(std::time::Duration::from_secs_f32(secs + 0.3));
+                drop(stream);
+                return;
+            }
+            Err(e) => format!("clip sound: couldn't open an audio stream ({e}), "),
         };
-        line.push_str(&format!(" at {volume}%; {}", sound_output_report()));
-        // Only when something changed, not on every clip.
-        static LAST: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
-        let mut last = LAST.lock();
-        if *last != line {
-            crate::paths::log(&line);
-            *last = line;
+        match play_with_playsound() {
+            Ok(()) => line.push_str("played with Windows' simple player instead"),
+            Err(e) => line.push_str(&format!("and Windows' simple player couldn't play it either ({e})")),
         }
+        log_clip_sound(format!("{line} at {volume}%; {}", sound_output_report()));
     });
+}
+
+/// Log a clip sound line, only when it differs from the last one (not on
+/// every clip).
+fn log_clip_sound(line: String) {
+    static LAST: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+    let mut last = LAST.lock();
+    if *last != line {
+        crate::paths::log(&line);
+        *last = line;
+    }
+}
+
+/// The old way: Windows' `PlaySound`, reading the ready buffer in place.
+fn play_with_playsound() -> windows::core::Result<()> {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    let sound = CLIP_SOUND.lock();
+    // With SND_MEMORY the "name" is a pointer to the WAV bytes. They stay put
+    // until the sound is changed, which stops playback first.
+    let played = unsafe { PlaySoundW(PCWSTR(sound.ready.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
+    if played.as_bool() { Ok(()) } else { Err(windows::core::Error::from_win32()) }
+}
+
+/// Silence before the sound, so outputs that power down when idle are awake
+/// by the time it starts.
+const CLIP_SOUND_LEAD_IN_SECS: f32 = 0.15;
+
+/// Start playing `wav` (16-bit PCM) on the default output device. Returns the
+/// stream (dropping it stops the sound), what it plays through, and how long
+/// it lasts in seconds.
+fn start_sound_stream(wav: &[u8]) -> Result<(cpal::Stream, String, f32)> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let (rate, channels, samples) = decode_pcm16(wav).ok_or_else(|| anyhow::anyhow!("not a 16-bit WAV"))?;
+    let device = cpal::default_host().default_output_device().ok_or_else(|| anyhow::anyhow!("no output device"))?;
+    let supported = device.default_output_config()?;
+    let config = supported.config();
+    let out = std::sync::Arc::new(fit_to_device(
+        &samples,
+        rate,
+        channels,
+        config.sample_rate,
+        config.channels,
+        CLIP_SOUND_LEAD_IN_SECS,
+    ));
+    let secs = out.len() as f32 / config.channels.max(1) as f32 / config.sample_rate.max(1) as f32;
+    let at = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let err = |e: cpal::Error| {
+        let msg = e.to_string();
+        if !msg.contains("underrun") {
+            crate::paths::log(format!("clip sound: audio stream error: {msg}"));
+        }
+    };
+    // Hands out the next samples, then silence.
+    let next = move |n: usize| {
+        let start = at.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        let out = out.clone();
+        (0..n).map(move |i| out.get(start + i).copied().unwrap_or(0.0))
+    };
+    let format = supported.sample_format();
+    let stream = match format {
+        cpal::SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
+            config.clone(),
+            move |data: &mut [f32], _| {
+                let n = data.len();
+                data.iter_mut().zip(next(n)).for_each(|(d, s)| *d = s)
+            },
+            err,
+            None,
+        )?,
+        cpal::SampleFormat::I16 => device.build_output_stream::<i16, _, _>(
+            config.clone(),
+            move |data: &mut [i16], _| {
+                let n = data.len();
+                data.iter_mut().zip(next(n)).for_each(|(d, s)| *d = (s * 32767.0) as i16)
+            },
+            err,
+            None,
+        )?,
+        other => bail!("the output wants {other:?} samples"),
+    };
+    stream.play()?;
+    let name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "the default output".into());
+    Ok((stream, format!("\"{name}\" ({} Hz, {} ch, {format:?})", config.sample_rate, config.channels), secs))
+}
+
+/// A 16-bit PCM WAV as (sample rate, channels, interleaved samples in -1..1).
+fn decode_pcm16(wav: &[u8]) -> Option<(u32, u16, Vec<f32>)> {
+    let data = pcm16_data(wav)?;
+    // pcm16_data found the fmt chunk; read its rate and channels the same way.
+    let mut at = 12;
+    let (mut rate, mut channels) = (0, 0);
+    while at + 8 <= wav.len() {
+        let len = u32::from_le_bytes(wav[at + 4..at + 8].try_into().ok()?) as usize;
+        let body = at + 8;
+        if &wav[at..at + 4] == b"fmt " && body + 8 <= wav.len() {
+            channels = u16::from_le_bytes([wav[body + 2], wav[body + 3]]);
+            rate = u32::from_le_bytes(wav[body + 4..body + 8].try_into().ok()?);
+            break;
+        }
+        at = body + len + (len & 1);
+    }
+    if rate == 0 || channels == 0 {
+        return None;
+    }
+    let samples = wav[data].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0).collect();
+    Some((rate, channels, samples))
+}
+
+/// `samples` (interleaved, `from_ch` channels at `from_rate`) converted to
+/// the device's rate and channel count, after `lead_in` seconds of silence.
+/// Mono goes to every channel; stereo to the first two (front left/right).
+fn fit_to_device(samples: &[f32], from_rate: u32, from_ch: u16, to_rate: u32, to_ch: u16, lead_in: f32) -> Vec<f32> {
+    let (from_ch, to_ch) = (from_ch.max(1) as usize, to_ch.max(1) as usize);
+    let frames = samples.len() / from_ch;
+    let out_frames = (frames as u64 * to_rate as u64 / from_rate.max(1) as u64) as usize;
+    let silent = (lead_in * to_rate as f32) as usize;
+    let mut out = vec![0.0; (silent + out_frames) * to_ch];
+    let frame = |f: usize, c: usize| samples[f.min(frames.saturating_sub(1)) * from_ch + c.min(from_ch - 1)];
+    for i in 0..out_frames {
+        // Linear interpolation between the two nearest source frames.
+        let pos = i as f64 * from_rate as f64 / to_rate as f64;
+        let (f, t) = (pos as usize, (pos.fract()) as f32);
+        let o = &mut out[(silent + i) * to_ch..(silent + i + 1) * to_ch];
+        let get = |c: usize| frame(f, c) * (1.0 - t) + frame(f + 1, c) * t;
+        match (from_ch, to_ch) {
+            (_, 1) => o[0] = (0..from_ch).map(get).sum::<f32>() / from_ch as f32,
+            (1, _) => o.iter_mut().for_each(|s| *s = get(0)),
+            _ => o.iter_mut().take(from_ch).enumerate().for_each(|(c, s)| *s = get(c)),
+        }
+    }
+    out
 }
 
 /// The default output device and the volumes that decide whether the clip
@@ -590,5 +720,45 @@ mod tests {
 
         // Not a WAV it understands: played as it is.
         assert_eq!(with_volume(b"not a wav", 200), b"not a wav");
+    }
+
+    #[test]
+    fn clip_sound_fits_the_device() {
+        use super::{DEFAULT_CLIP_SOUND, decode_pcm16, fit_to_device};
+        let (rate, ch, samples) = decode_pcm16(DEFAULT_CLIP_SOUND).unwrap();
+        assert_eq!((rate, ch), (44100, 2));
+        let frames = samples.len() / 2;
+
+        // 44.1 kHz stereo onto a 48 kHz stereo device, after 0.15 s of silence.
+        let out = fit_to_device(&samples, rate, ch, 48000, 2, 0.15);
+        let silent = (0.15 * 48000.0) as usize;
+        assert_eq!(out.len() / 2, silent + frames * 48000 / 44100);
+        assert!(out[..silent * 2].iter().all(|s| *s == 0.0));
+        let peak = |s: &[f32]| s.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!((peak(&out) - peak(&samples)).abs() < 0.05, "same loudness");
+
+        // Same rate: the samples come through unchanged.
+        assert_eq!(fit_to_device(&samples, rate, ch, rate, 2, 0.0), samples);
+        // Mono device: the average of left and right.
+        let mono = fit_to_device(&[0.2, 0.4, -0.2, 0.0], 100, 2, 100, 1, 0.0);
+        assert!((mono[0] - 0.3).abs() < 1e-6 && (mono[1] + 0.1).abs() < 1e-6);
+        // 7.1 device: stereo on front left/right, the rest silent.
+        let wide = fit_to_device(&[0.2, 0.4], 100, 2, 100, 8, 0.0);
+        assert_eq!(wide, vec![0.2, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        // Mono sound: on every channel.
+        assert_eq!(fit_to_device(&[0.5], 100, 1, 100, 2, 0.0), vec![0.5, 0.5]);
+    }
+
+    /// Opens a real output stream and plays the clip sound at 0% (silent).
+    /// Needs an output device, so it only runs when asked.
+    #[test]
+    #[ignore]
+    fn clip_sound_stream_opens() {
+        let wav = super::with_volume(super::DEFAULT_CLIP_SOUND, 0);
+        let (stream, how, secs) = super::start_sound_stream(&wav).unwrap();
+        println!("{how}, {secs:.2} s");
+        assert!(secs > 0.4 && secs < 0.6);
+        std::thread::sleep(std::time::Duration::from_secs_f32(secs));
+        drop(stream);
     }
 }

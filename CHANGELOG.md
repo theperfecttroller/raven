@@ -4,6 +4,10 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.10.2
+
+- **Clip sound on more PCs:** Raven now plays the clip sound through its own audio stream, the same way it records, instead of Windows' simple sound player. That player stayed silent on some PCs even though Windows said it had played.
+
 ## 0.10.1
 
 - **Louder clip sound:** the built-in sound is louder and a little longer, so it's easier to hear with your volume turned down.
