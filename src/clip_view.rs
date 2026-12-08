@@ -65,6 +65,12 @@ pub struct ClipView {
     tracks_on: Vec<bool>,
     /// Per-track volume in percent (0–200), one slider per audio track.
     track_vol: Vec<Entity<SliderState>>,
+    /// Master volume of the apps grouped under System ("System · Chrome"),
+    /// if the clip has any; it multiplies theirs.
+    group_vol: Option<Entity<SliderState>>,
+    group_on: bool,
+    /// The System group is unfolded.
+    group_open: bool,
     title_input: Entity<InputState>,
     app_input: Entity<InputState>,
     tag_input: Entity<InputState>,
@@ -182,22 +188,22 @@ impl ClipView {
             let info = probe_job.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.tracks_on = vec![true; info.tracks.len()];
-                this.track_vol = (0..info.tracks.len())
-                    .map(|_| {
-                        let s = cx.new(|_| SliderState::new().min(0.0).max(200.0).step(5.0).default_value(100.0));
-                        cx.subscribe_in(&s, window, |this, _, ev: &SliderEvent, _, cx| {
-                            // Live label while dragging; the player picks up the
-                            // new mix when the handle is let go.
-                            if matches!(ev, SliderEvent::Release(_)) && this.playing {
-                                this.pause(cx);
-                                this.play(cx);
-                            }
-                            cx.notify();
-                        })
-                        .detach();
-                        s
+                let mut volume_slider = || {
+                    let s = cx.new(|_| SliderState::new().min(0.0).max(200.0).step(5.0).default_value(100.0));
+                    cx.subscribe_in(&s, window, |this, _, ev: &SliderEvent, _, cx| {
+                        // Live label while dragging; the player picks up the
+                        // new mix when the handle is let go.
+                        if matches!(ev, SliderEvent::Release(_)) && this.playing {
+                            this.pause(cx);
+                            this.play(cx);
+                        }
+                        cx.notify();
                     })
-                    .collect();
+                    .detach();
+                    s
+                };
+                this.track_vol = (0..info.tracks.len()).map(|_| volume_slider()).collect();
+                this.group_vol = info.tracks.iter().any(|t| in_system_group(t)).then(&mut volume_slider);
                 let still_size = if this.fullscreen { info.full } else { info.size };
                 this.stills = Some(StillWorker::new(&info.path, still_size));
                 this.scrub_cache = Some(ScrubCache::build(&info.path, info.duration, info.size));
@@ -237,6 +243,9 @@ impl ClipView {
             trim,
             tracks_on,
             track_vol: Vec::new(),
+            group_vol: None,
+            group_on: true,
+            group_open: false,
             title_input,
             app_input,
             tag_input,
@@ -264,13 +273,20 @@ impl ClipView {
         view
     }
 
-    /// Effective volume of every track (muted = 0.0, 1.0 = unchanged).
+    /// Effective volume of every track (muted = 0.0, 1.0 = unchanged); the
+    /// System group's master scales the apps in it.
     fn track_volumes(&self, cx: &App) -> Vec<f32> {
+        let group = match &self.group_vol {
+            Some(s) if self.group_on => s.read(cx).value().start() / 100.0,
+            Some(_) => 0.0,
+            None => 1.0,
+        };
         (0..self.info.tracks.len())
             .map(|i| {
                 let on = self.tracks_on.get(i).copied().unwrap_or(true);
                 let pct = self.track_vol.get(i).map(|s| s.read(cx).value().start()).unwrap_or(100.0);
-                if on { pct / 100.0 } else { 0.0 }
+                let own = if on { pct / 100.0 } else { 0.0 };
+                if in_system_group(&self.info.tracks[i]) { own * group } else { own }
             })
             .collect()
     }
@@ -558,6 +574,15 @@ impl ClipView {
         if changed {
             cx.notify();
         }
+    }
+
+    fn toggle_group(&mut self, cx: &mut Context<Self>) {
+        self.group_on = !self.group_on;
+        if self.playing {
+            self.pause(cx);
+            self.play(cx);
+        }
+        cx.notify();
     }
 
     fn toggle_track(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -1004,53 +1029,54 @@ impl ClipView {
     }
 
     /// One row per audio track: mute button, name, volume slider, percentage.
+    /// Apps inside System sit under a System row (folded away at first) whose
+    /// slider turns all of them up or down.
     fn render_audio(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let rows: Vec<AnyElement> = self
-            .info
-            .tracks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, name)| {
-                let slider = self.track_vol.get(i)?.clone();
-                let on = self.tracks_on.get(i).copied().unwrap_or(true);
-                let pct = slider.read(cx).value().start();
-                Some(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .child(
-                            button(("track", i))
-                                .icon(Icon::empty().path(if on { crate::VOLUME_ICON } else { crate::MUTED_ICON }))
-                                .ghost()
-                                .small()
-                                .when(!on, |b| b.text_color(theme.muted_foreground))
-                                .tooltip(if on { "Mute" } else { "Unmute" })
-                                .on_click(cx.listener(move |this, _, _, cx| this.toggle_track(i, cx))),
-                        )
-                        .child(
-                            div()
-                                .w(px(110.))
-                                .text_sm()
-                                .when(!on, |d| d.text_color(theme.muted_foreground))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(name.clone()),
-                        )
-                        .child(div().flex_1().when(!on, |d| d.opacity(0.4)).child(Slider::new(&slider)))
-                        .child(
-                            div()
-                                .w(px(48.))
-                                .text_sm()
-                                .text_right()
-                                .text_color(theme.muted_foreground)
-                                .child(if on { format!("{pct:.0}%") } else { "Muted".into() }),
-                        )
-                        .into_any_element(),
-                )
-            })
-            .collect();
+        let tracks = self.info.tracks.clone();
+        let mut members: Vec<usize> = (0..tracks.len()).filter(|&i| in_system_group(&tracks[i])).collect();
+        // Other (Windows sounds and the rest) last.
+        members.sort_by_key(|&i| tracks[i].ends_with("Other"));
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut group_done = false;
+        for (i, name) in tracks.iter().enumerate() {
+            if in_system_group(name) {
+                if group_done {
+                    continue;
+                }
+                group_done = true;
+                let Some(slider) = self.group_vol.clone() else { continue };
+                let open = self.group_open;
+                let header = self
+                    .volume_row(("group-mute", 0usize), "System".into(), self.group_on, &slider, cx.listener(|this, _, _, cx| this.toggle_group(cx)), cx)
+                    .child(
+                        button("group-open")
+                            .icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                            .ghost()
+                            .xsmall()
+                            .tooltip(if open { "Hide the apps" } else { "Show each app" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.group_open = !this.group_open;
+                                cx.notify();
+                            })),
+                    );
+                rows.push(header.into_any_element());
+                if open {
+                    for &m in &members {
+                        let Some(slider) = self.track_vol.get(m).cloned() else { continue };
+                        let on = self.tracks_on.get(m).copied().unwrap_or(true);
+                        let label = tracks[m].strip_prefix(crate::recorder::SYSTEM_PREFIX).unwrap_or(&tracks[m]).to_string();
+                        let row = self.volume_row(("track", m), label, on, &slider, cx.listener(move |this, _, _, cx| this.toggle_track(m, cx)), cx);
+                        rows.push(div().pl_6().child(row).into_any_element());
+                    }
+                }
+                continue;
+            }
+            let Some(slider) = self.track_vol.get(i).cloned() else { continue };
+            let on = self.tracks_on.get(i).copied().unwrap_or(true);
+            let row = self.volume_row(("track", i), name.clone(), on, &slider, cx.listener(move |this, _, _, cx| this.toggle_track(i, cx)), cx);
+            rows.push(row.into_any_element());
+        }
         v_flex()
             .gap_1()
             .p_3()
@@ -1065,6 +1091,51 @@ impl ClipView {
             )
             .children(rows)
             .into_any_element()
+    }
+
+    /// Mute button, name, volume slider and percentage.
+    fn volume_row(
+        &self,
+        id: impl Into<ElementId>,
+        name: String,
+        on: bool,
+        slider: &Entity<SliderState>,
+        toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> Div {
+        let theme = cx.theme();
+        let pct = slider.read(cx).value().start();
+        h_flex()
+            .gap_3()
+            .items_center()
+            .child(
+                button(id)
+                    .icon(Icon::empty().path(if on { crate::VOLUME_ICON } else { crate::MUTED_ICON }))
+                    .ghost()
+                    .small()
+                    .when(!on, |b| b.text_color(theme.muted_foreground))
+                    .tooltip(if on { "Mute" } else { "Unmute" })
+                    .on_click(toggle),
+            )
+            .child(
+                div()
+                    .w(px(110.))
+                    .text_sm()
+                    .when(!on, |d| d.text_color(theme.muted_foreground))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(name),
+            )
+            .child(div().flex_1().when(!on, |d| d.opacity(0.4)).child(Slider::new(slider)))
+            .child(
+                div()
+                    .w(px(48.))
+                    .text_sm()
+                    .text_right()
+                    .text_color(theme.muted_foreground)
+                    .child(if on { format!("{pct:.0}%") } else { "Muted".into() }),
+            )
     }
 
     fn render_details(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1227,4 +1298,9 @@ impl Drop for ClipView {
     fn drop(&mut self) {
         self.release_file();
     }
+}
+
+/// A track of an app inside System ("System · Chrome", "System · Other").
+fn in_system_group(track: &str) -> bool {
+    track.starts_with(crate::recorder::SYSTEM_PREFIX)
 }

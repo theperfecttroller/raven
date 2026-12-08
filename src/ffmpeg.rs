@@ -6,6 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::JobObjects::*;
@@ -338,24 +339,62 @@ pub fn make_thumbnail(clip: &Path, thumb: &Path, at_secs: f64) -> Result<()> {
 ///   the name each gets in the clip.
 /// - `outpoint`: where to stop in the last segment, in that segment's own
 ///   timestamps; `None` keeps all of it.
-pub fn concat_segments(segments: &[PathBuf], out: &Path, tracks: &[(usize, &str)], outpoint: Option<f64>) -> Result<()> {
+/// One audio track of the replay buffer that goes into a clip.
+#[derive(Clone, Debug)]
+pub struct ClipTrack {
+    /// Its audio track number in the buffer.
+    pub index: usize,
+    pub name: String,
+    /// Recorded `late` behind the video (the per-app tracks).
+    pub late: bool,
+}
+
+/// Join replay-buffer segments into a clip, up to `outpoint` (seconds into
+/// the last segment). Tracks marked late are moved `late_by` earlier to line
+/// up with the video. (The buffer keeps them late rather than recording the
+/// video late: ffmpeg pauses a live source that runs ahead of the others,
+/// which made the screen capture drop frames.)
+pub fn concat_segments(segments: &[PathBuf], out: &Path, tracks: &[ClipTrack], outpoint: Option<f64>, late_by: Duration) -> Result<()> {
+    let list = |outpoint: Option<f64>| {
+        let mut list = String::new();
+        for s in segments {
+            let p = s.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
+            list.push_str(&format!("file '{p}'\n"));
+        }
+        if let Some(t) = outpoint {
+            list.push_str(&format!("outpoint {t:.3}\n"));
+        }
+        list
+    };
+    let shift = tracks.iter().any(|t| t.late) && !late_by.is_zero();
+    let d = late_by.as_secs_f64();
     let list_path = out.with_extension("txt");
-    let mut list = String::new();
-    for s in segments {
-        let p = s.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
-        list.push_str(&format!("file '{p}'\n"));
-    }
-    if let Some(t) = outpoint {
-        list.push_str(&format!("outpoint {t:.3}\n"));
-    }
-    std::fs::write(&list_path, list)?;
+    let late_path = out.with_extension("late.txt");
+    std::fs::write(&list_path, list(outpoint))?;
     let mut c = ffmpeg();
-    c.args(["-loglevel", "error", "-f", "concat", "-safe", "0", "-i"]).arg(&list_path).args(["-map", "0:v"]);
-    for (src, _) in tracks {
-        c.args(["-map", &format!("0:a:{src}")]);
+    c.args(["-loglevel", "error"]);
+    if shift {
+        // The video and microphone go `d` later; the late tracks' list runs
+        // `d` longer, to the same moment.
+        std::fs::write(&late_path, list(outpoint.map(|t| t + d)))?;
+        c.args(["-itsoffset", &format!("{d:.3}")]);
+    }
+    c.args(["-f", "concat", "-safe", "0", "-i"]).arg(&list_path);
+    if shift {
+        c.args(["-f", "concat", "-safe", "0", "-i"]).arg(&late_path);
+    }
+    c.args(["-map", "0:v"]);
+    for t in tracks {
+        let input = if shift && t.late { 1 } else { 0 };
+        c.args(["-map", &format!("{input}:a:{}", t.index)]);
     }
     c.args(["-c", "copy", "-movflags", "+faststart"]);
-    for (i, (_, t)) in tracks.iter().enumerate() {
+    if shift {
+        // Drop the late tracks' lead-in before the first frame (a little of
+        // it stays, so the first keyframe is surely kept).
+        c.args(["-ss", &format!("{:.3}", (d - 0.05).max(0.0))]);
+    }
+    for (i, t) in tracks.iter().map(|t| &t.name).enumerate() {
         // MP4 keeps a track's name in handler_name; title is set too for MKV-aware tools.
         c.arg(format!("-metadata:s:a:{i}")).arg(format!("title={t}"));
         c.arg(format!("-metadata:s:a:{i}")).arg(format!("handler_name={t}"));
@@ -363,6 +402,7 @@ pub fn concat_segments(segments: &[PathBuf], out: &Path, tracks: &[(usize, &str)
     c.arg(out);
     let output = c.stdout(Stdio::null()).stderr(Stdio::piped()).output()?;
     let _ = std::fs::remove_file(&list_path);
+    let _ = std::fs::remove_file(&late_path);
     if !output.status.success() {
         bail!("ffmpeg concat failed: {}", String::from_utf8_lossy(&output.stderr));
     }

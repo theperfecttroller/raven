@@ -24,12 +24,17 @@ fn window_monitor(hwnd: HWND) -> String {
 }
 
 fn process_path(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    exe_path(pid)
+}
+
+/// Full path of a running process's exe.
+pub fn exe_path(pid: u32) -> Option<String> {
     unsafe {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == std::process::id() {
-            return None;
-        }
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
@@ -41,7 +46,7 @@ fn process_path(hwnd: HWND) -> Option<String> {
 }
 
 /// "Counter-Strike 2" from the exe's version info, else the exe stem.
-fn app_display_name(exe: &str) -> String {
+pub fn app_display_name(exe: &str) -> String {
     let stem = Path::new(exe)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())

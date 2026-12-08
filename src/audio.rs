@@ -23,27 +23,22 @@ use windows::core::HSTRING;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
+    /// What the speakers play (minus the apps on tracks of their own).
     System,
-    /// Discord's process tree, split out of System (see `proc_audio`).
-    Discord,
+    /// An app on its own track, like Discord (see `app_audio`).
+    App,
+    /// One app inside System, grouped under it in the editor.
+    SystemApp,
     Mic,
 }
 
-impl SourceKind {
-    pub fn title(self) -> &'static str {
-        match self {
-            SourceKind::System => "System",
-            SourceKind::Discord => "Discord",
-            SourceKind::Mic => "Microphone",
-        }
-    }
-}
-
-type Queue = Arc<Mutex<VecDeque<f32>>>;
+pub(crate) type Queue = Arc<Mutex<VecDeque<f32>>>;
 
 /// A live capture device that fans out interleaved f32 samples to subscribers.
 pub struct Source {
     pub kind: SourceKind,
+    /// The app on this track (`App` and `SystemApp` sources).
+    label: Mutex<String>,
     pub sample_rate: u32,
     pub channels: u16,
     subscribers: Mutex<Vec<Queue>>,
@@ -68,12 +63,21 @@ impl Source {
     pub(crate) fn new_fed(kind: SourceKind, sample_rate: u32, channels: u16) -> Arc<Self> {
         Arc::new(Self {
             kind,
+            label: Mutex::new(String::new()),
             sample_rate,
             channels,
             subscribers: Mutex::new(Vec::new()),
             stop: Arc::new(AtomicBool::new(false)),
             last_sound_ms: AtomicU64::new(0),
         })
+    }
+
+    pub fn label(&self) -> String {
+        self.label.lock().clone()
+    }
+
+    pub fn set_label(&self, label: &str) {
+        *self.label.lock() = label.to_string();
     }
 
     /// Whether this source delivered anything audible in the last `d`.
@@ -96,7 +100,7 @@ impl Source {
         }
     }
 
-    fn subscribe(&self) -> Queue {
+    pub(crate) fn subscribe(&self) -> Queue {
         let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
         self.subscribers.lock().push(q.clone());
         q
@@ -133,7 +137,7 @@ pub fn open_source(kind: SourceKind, mic_name: Option<&str>) -> Option<Arc<Sourc
         .spawn(move || {
             let host = cpal::default_host();
             let device = match kind {
-                SourceKind::System | SourceKind::Discord => host.default_output_device(),
+                SourceKind::System | SourceKind::App | SourceKind::SystemApp => host.default_output_device(),
                 SourceKind::Mic => mic_name
                     .as_deref()
                     .and_then(|want| {
@@ -148,8 +152,8 @@ pub fn open_source(kind: SourceKind, mic_name: Option<&str>) -> Option<Arc<Sourc
                 return;
             };
             let supported = match kind {
-                SourceKind::System | SourceKind::Discord => device.default_output_config(),
                 SourceKind::Mic => device.default_input_config(),
+                _ => device.default_output_config(),
             };
             let Ok(supported) = supported else {
                 let _ = tx.send(None);
@@ -158,6 +162,7 @@ pub fn open_source(kind: SourceKind, mic_name: Option<&str>) -> Option<Arc<Sourc
             let config = supported.config();
             let source = Arc::new(Source {
                 kind,
+                label: Mutex::new(String::new()),
                 sample_rate: config.sample_rate,
                 channels: config.channels,
                 subscribers: Mutex::new(Vec::new()),

@@ -19,7 +19,7 @@ use crate::foreground;
 use crate::library::Library;
 use crate::monitors::Monitor;
 use crate::paths;
-use crate::proc_audio;
+use crate::app_audio;
 use crate::shell;
 
 const SEGMENT_SECS: u32 = 2;
@@ -85,6 +85,9 @@ struct Inner {
     monitors: Vec<Monitor>,
     recorders: Vec<MonitorRecorder>,
     sources: Vec<Arc<Source>>,
+    /// How late the per-app audio tracks run (see `app_audio`); the video
+    /// and microphone are shifted by as much to stay in sync.
+    delay: Duration,
     encoder: Option<Encoder>,
     paused: bool,
     /// When each screen (device name) was last clipped, for the cooldown.
@@ -106,6 +109,7 @@ impl Capture {
                 monitors: Vec::new(),
                 recorders: Vec::new(),
                 sources: Vec::new(),
+                delay: Duration::ZERO,
                 encoder: None,
                 paused: false,
                 last_clip: HashMap::new(),
@@ -167,11 +171,17 @@ impl Capture {
         std::thread::spawn(move || {
             let encoder = ffmpeg::resolve_encoder(settings.encoder);
             let mut sources = Vec::new();
+            let mut delay = Duration::ZERO;
             if settings.record_system_audio {
-                let split = if settings.separate_discord { proc_audio::open_split() } else { None };
-                if let Some((system, discord)) = split {
-                    sources.push(system);
-                    sources.push(discord);
+                // A slot isn't handed to another app while its sound could
+                // still end up in a clip.
+                let hold = Duration::from_secs(settings.clip_secs as u64 + 15);
+                let per_app = settings.split_system || !settings.own_track_apps.is_empty();
+                let tracks = if per_app { app_audio::open(&settings.own_track_apps, settings.split_system, hold) } else { None };
+                if let Some(t) = tracks {
+                    sources.push(t.system);
+                    sources.extend(t.apps);
+                    delay = app_audio::DELAY;
                 } else if let Some(s) = audio::open_source(SourceKind::System, None) {
                     sources.push(s);
                 }
@@ -187,6 +197,7 @@ impl Capture {
             }
             inner.encoder = Some(encoder);
             inner.sources = sources.clone();
+            inner.delay = delay;
             for m in &monitors {
                 let enabled = settings.monitor(&m.device_name).map(|s| s.enabled).unwrap_or(true);
                 if !enabled {
@@ -236,7 +247,7 @@ impl Capture {
     fn save(&self, only: Option<&str>) {
         let pressed = SystemTime::now();
         let now = Instant::now();
-        let (jobs, settings, tracks) = {
+        let (jobs, settings, tracks, delay) = {
             let mut inner = self.inner.lock();
             let recs: Vec<(PathBuf, Monitor)> = inner
                 .recorders
@@ -260,17 +271,9 @@ impl Capture {
             for (_, m) in &recs {
                 inner.last_clip.insert(m.device_name.clone(), now);
             }
-            // Every buffer has a track per source; the Discord one only makes it
-            // into the clip if Discord made a sound during it.
-            let window = Duration::from_secs(inner.settings.clip_secs as u64 + 2);
-            let tracks: Vec<(usize, &'static str)> = inner
-                .sources
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.kind != SourceKind::Discord || s.heard_within(window))
-                .map(|(i, s)| (i, s.kind.title()))
-                .collect();
-            (recs, inner.settings.clone(), tracks)
+            let window = Duration::from_secs(inner.settings.clip_secs as u64 + 2) + inner.delay;
+            let tracks = clip_tracks(&inner.sources, window, !inner.delay.is_zero());
+            (recs, inner.settings.clone(), tracks, inner.delay)
         };
         if settings.sound_on_clip {
             shell::play_clip_sound();
@@ -283,8 +286,8 @@ impl Capture {
             let tracks = tracks.clone();
             std::thread::spawn(move || {
                 // Let the current segment pick up the moment the key was pressed.
-                std::thread::sleep(Duration::from_millis(600));
-                match build_clip(&dir, &settings, &tracks, &app, &monitor, &library, pressed) {
+                std::thread::sleep(Duration::from_millis(600) + delay);
+                match build_clip(&dir, &settings, &tracks, &app, &monitor, &library, pressed, delay) {
                     Ok(id) => {
                         let _ = events.send(AppEvent::ClipSaved(id));
                         if settings.auto_cleanup {
@@ -303,6 +306,34 @@ impl Capture {
     }
 }
 
+/// The audio tracks a clip gets: (index in the buffer, name). Every buffer
+/// has a track per source; app tracks only make it into a clip if the app
+/// made a sound during it. Apps inside System are named "System · Chrome",
+/// and System itself "System · Other" next to them. With per-app audio
+/// (`late`), all but the microphone were recorded late.
+fn clip_tracks(sources: &[Arc<Source>], window: Duration, late: bool) -> Vec<ffmpeg::ClipTrack> {
+    let heard = |s: &Source| s.heard_within(window);
+    let split = sources.iter().any(|s| s.kind == SourceKind::SystemApp && heard(s));
+    sources
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !matches!(s.kind, SourceKind::App | SourceKind::SystemApp) || heard(s))
+        .map(|(i, s)| {
+            let name = match s.kind {
+                SourceKind::System if split => format!("{SYSTEM_PREFIX}Other"),
+                SourceKind::System => "System".to_string(),
+                SourceKind::SystemApp => format!("{SYSTEM_PREFIX}{}", s.label()),
+                SourceKind::App => s.label(),
+                SourceKind::Mic => "Microphone".to_string(),
+            };
+            ffmpeg::ClipTrack { index: i, name, late: late && s.kind != SourceKind::Mic }
+        })
+        .collect()
+}
+
+/// Start of the names of tracks grouped under System.
+pub const SYSTEM_PREFIX: &str = "System · ";
+
 fn sanitize(name: &str) -> String {
     let s: String = name
         .chars()
@@ -312,14 +343,16 @@ fn sanitize(name: &str) -> String {
     if s.is_empty() { "Unknown".into() } else { s }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_clip(
     dir: &Path,
     settings: &Settings,
-    tracks: &[(usize, &str)],
+    tracks: &[ffmpeg::ClipTrack],
     app: &str,
     monitor: &Monitor,
     library: &Arc<Mutex<Library>>,
     pressed: SystemTime,
+    delay: Duration,
 ) -> Result<i64> {
     let mut segs: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
@@ -340,7 +373,8 @@ fn build_clip(
     // buffer (~0.6 s later), which would also catch the clip sound. The
     // recorder flushes every packet, so the newest segment's write time is
     // "now" in its content; everything recorded after the press is trimmed
-    // from the end, dropping whole segments that started after it.
+    // from the end, dropping whole segments that started after it. (The
+    // per-app tracks run `delay` late; the join lines them up.)
     let mut outpoint = None;
     let newest = segs.last().map(|(_, p)| p.clone()).unwrap_or_default();
     // Probe before reading the write time, so the time covers all it saw.
@@ -381,9 +415,9 @@ fn build_clip(
         out.display(),
         take.len(),
         outpoint,
-        tracks.iter().map(|(_, t)| *t).collect::<Vec<_>>()
+        tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()
     ));
-    ffmpeg::concat_segments(&take, &out, tracks, outpoint)?;
+    ffmpeg::concat_segments(&take, &out, tracks, outpoint, delay)?;
     library.lock().add_clip(&out, app, &monitor.friendly_name)
 }
 
@@ -427,6 +461,8 @@ fn spawn_recorder_thread(
 
                 let mut cmd = ffmpeg::ffmpeg();
                 cmd.args(["-loglevel", "error"]);
+                // Everything is recorded as it arrives (the per-app tracks
+                // `delay` late); clips line it up when they're saved.
                 for (feed, src) in &feeds {
                     cmd.args(feed.input_args(src));
                 }

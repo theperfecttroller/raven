@@ -2,7 +2,7 @@
 
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +18,7 @@ use gpui_kit::*;
 use crate::widgets::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
+use crate::app_audio;
 use crate::audio;
 use crate::changelog;
 use crate::clip_view::{ClipView, ClipViewEvent};
@@ -94,6 +95,13 @@ pub struct RavenApp {
     upload_key_input: Entity<InputState>,
     capturing_for: Option<String>,
     mic_select: Entity<SelectState<Vec<String>>>,
+    /// "Add app" for apps on their own track: apps playing sound right now.
+    app_select: Entity<SelectState<Vec<String>>>,
+    /// (exe name, display name) of the apps playing sound, refreshed every
+    /// few seconds while Settings is open.
+    apps_playing: Vec<(String, String)>,
+    /// Display names seen for exe names ("spotify" → "Spotify").
+    app_names: HashMap<String, String>,
     selects: SettingSelects,
     detail: Option<Entity<ClipView>>,
     hwnd: Option<isize>,
@@ -221,6 +229,33 @@ impl RavenApp {
             let name = (name != DEFAULT_MIC).then(|| name.clone());
             if name != this.settings.mic_device {
                 this.update_settings(true, cx, |s| s.mic_device = name);
+            }
+        })
+        .detach();
+        let app_select = cx.new(|cx| SelectState::new(Vec::<String>::new(), None, window, cx));
+        cx.subscribe_in(&app_select, window, |this, _, ev: &SelectEvent<Vec<String>>, window, cx| {
+            let SelectEvent::Confirm(Some(name)) = ev else { return };
+            if let Some((exe, _)) = this.apps_playing.iter().find(|(_, n)| n == name).cloned() {
+                if !this.settings.own_track_apps.contains(&exe) {
+                    this.update_settings(true, cx, |s| s.own_track_apps.push(exe));
+                }
+            }
+            this.app_select.update(cx, |s, cx| s.set_selected_index(None, window, cx));
+            let playing = this.apps_playing.clone();
+            this.set_apps_playing(playing, window, cx);
+        })
+        .detach();
+        // Keep "Add app" up to date while Settings is open.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let open = this.update(cx, |this, _| this.page == Page::Settings).unwrap_or(false);
+                if open {
+                    let apps = cx.background_executor().spawn(async { app_audio::apps_with_sound() }).await;
+                    if this.update_in(cx, |this, window, cx| this.set_apps_playing(apps, window, cx)).is_err() {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(Duration::from_secs(3)).await;
             }
         })
         .detach();
@@ -414,6 +449,9 @@ impl RavenApp {
             upload_key_input,
             capturing_for: None,
             mic_select,
+            app_select,
+            apps_playing: Vec::new(),
+            app_names: HashMap::new(),
             selects,
             detail: None,
             hwnd: None,
@@ -790,6 +828,67 @@ impl RavenApp {
     }
 
     /// Apply a settings change. `restart` restarts the recorders.
+    /// New list of apps playing sound: offer the ones not on a track yet.
+    fn set_apps_playing(&mut self, apps: Vec<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
+        for (exe, name) in &apps {
+            self.app_names.insert(exe.clone(), name.clone());
+        }
+        let offer: Vec<String> = apps
+            .iter()
+            .filter(|(exe, _)| !self.settings.own_track_apps.iter().any(|a| app_audio::exe_is(exe, a)))
+            .map(|(_, n)| n.clone())
+            .collect();
+        self.apps_playing = apps;
+        self.app_select.update(cx, |s, cx| s.set_items(offer, window, cx));
+        cx.notify();
+    }
+
+    /// The apps on their own track, each with a button to put it back in System.
+    fn render_own_track_apps(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let apps = self.settings.own_track_apps.clone();
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .pb_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .when(apps.is_empty(), |d| {
+                d.child(div().text_xs().text_color(theme.muted_foreground).child("None: every app's sound is in System."))
+            })
+            .children(apps.into_iter().enumerate().map(|(i, exe)| {
+                let name = self.app_names.get(&exe).cloned().unwrap_or_else(|| {
+                    let mut c = exe.chars();
+                    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+                });
+                h_flex()
+                    .gap_1()
+                    .pl_3()
+                    .pr_1()
+                    .py_0p5()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .child(name)
+                    .child(
+                        Button::new(("own-app-remove", i))
+                            .icon(IconName::Close)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Back into System")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let exe = exe.clone();
+                                this.update_settings(true, cx, |s| s.own_track_apps.retain(|a| *a != exe));
+                                let playing = this.apps_playing.clone();
+                                this.set_apps_playing(playing, window, cx);
+                            })),
+                    )
+            }))
+            .into_any_element()
+    }
+
     fn update_settings(&mut self, restart: bool, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
         let before = self.settings.clone();
         f(&mut self.settings);
@@ -1961,14 +2060,26 @@ impl RavenApp {
                     ))
                     .when(s.record_system_audio, |d| {
                         d.child(self.setting_row(
-                            "Put Discord on its own track",
-                            Some("Records Discord separately from other system audio, with its own volume slider. Clips only get the track if Discord made a sound during them."),
-                            switch("discord").checked(s.separate_discord).on_click(cx.listener(|this, v: &bool, _, cx| {
+                            "Split System by app",
+                            Some("Each app playing sound gets its own track inside System (up to 6), so you can turn one down in the clip editor. Windows sounds and any further apps stay in System \u{b7} Other."),
+                            switch("split-system").checked(s.split_system).on_click(cx.listener(|this, v: &bool, _, cx| {
                                 let v = *v;
-                                this.update_settings(true, cx, |s| s.separate_discord = v)
+                                this.update_settings(true, cx, |s| s.split_system = v)
                             })),
                             cx,
                         ))
+                        .child(self.setting_row(
+                            "Apps on their own track",
+                            Some("Kept out of System from the moment they start, with a track of their own. Clips only get an app's track if it made a sound. Add an app while it's playing sound."),
+                            div()
+                                .w(px(200.))
+                                .flex_none()
+                                .child(Select::new(&self.app_select).small().placeholder("Add app").menu_width(px(240.)).empty(|_, cx: &App| {
+                                    div().p_2().text_xs().text_color(cx.theme().muted_foreground).child("No other app is playing sound right now.")
+                                })),
+                            cx,
+                        ))
+                        .child(self.render_own_track_apps(cx))
                     })
                     .child(self.setting_row(
                         "Record microphone",

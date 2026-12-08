@@ -4,6 +4,12 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.10.0
+
+- **Every app on its own track:** clips now keep each app's sound apart. Discord and Spotify get their own tracks, and the rest (your game, browser and so on) sit inside System, so you can turn the music down or mute a friend without touching the game.
+- **System folds open:** in the clip editor, System has one slider for all of it. Unfold it to set each app's volume; "Other" holds Windows sounds and any app without a track of its own.
+- **Choose which apps get their own track:** Settings → Audio → "Apps on their own track" lists apps playing sound right now. "Split System by app" turns the splitting off.
+
 ## 0.9.2
 
 - **Raven is open source:** the code is on GitHub under the MIT license.

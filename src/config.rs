@@ -94,8 +94,16 @@ pub struct Settings {
     pub resolution: Resolution,
     pub draw_mouse: bool,
     pub record_system_audio: bool,
-    /// Record Discord on its own track instead of inside System.
-    pub separate_discord: bool,
+    /// Apps recorded on a track of their own instead of inside System, by exe
+    /// name without ".exe" ("discord", "spotify").
+    pub own_track_apps: Vec<String>,
+    /// Give every other app in System a track too (grouped under System in
+    /// the clip editor).
+    pub split_system: bool,
+    /// Before 0.10: `false` kept Discord inside System. Read once to carry
+    /// that over to `own_track_apps`, never written.
+    #[serde(skip_serializing)]
+    pub separate_discord: Option<bool>,
     pub record_mic: bool,
     /// cpal device name; `None` uses the default microphone.
     pub mic_device: Option<String>,
@@ -140,7 +148,9 @@ impl Default for Settings {
             resolution: Resolution::Native,
             draw_mouse: true,
             record_system_audio: true,
-            separate_discord: true,
+            own_track_apps: vec!["discord".into(), "spotify".into()],
+            split_system: true,
+            separate_discord: None,
             record_mic: true,
             mic_device: None,
             monitors: Vec::new(),
@@ -167,8 +177,13 @@ impl Settings {
         let path = paths::settings_file();
         let Ok(text) = std::fs::read_to_string(&path) else { return Self::default() };
         // Tolerate a UTF-8 BOM (Notepad / PowerShell 5 add one).
-        match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
-            Ok(settings) => settings,
+        match serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}')) {
+            Ok(mut settings) => {
+                if settings.separate_discord.take() == Some(false) {
+                    settings.own_track_apps.retain(|a| a != "discord");
+                }
+                settings
+            }
             Err(e) => {
                 // Starting over would save the defaults on top of it: keep the
                 // broken file so nothing is lost and it can be fixed by hand.

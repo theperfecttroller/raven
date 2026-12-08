@@ -1,24 +1,18 @@
-//! Per-process audio capture (WASAPI process loopback, Windows 10 2004+).
-//!
-//! Splits what the speakers play into two sources:
-//! - **Discord**: Discord's whole process tree (voice chat, its sounds).
-//! - **System**: everything except Discord's tree, so voices aren't doubled.
-//!   While Discord isn't running it excludes Raven's own tree instead, so the
-//!   clip sound and the editor's playback stay out of clips.
-//!
-//! Both are fed at a fixed 48 kHz stereo float, so the ffmpeg recorders can
-//! keep running while a watcher thread re-targets the capture whenever
-//! Discord starts, quits or restarts.
+//! Per-process audio capture (WASAPI process loopback, Windows 10 2004+):
+//! record one process tree, or everything except one. `app_audio` builds the
+//! per-app tracks on top of this.
 
-use crossbeam_channel::Sender;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{BLOB, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemAlloc, CoUninitialize};
+use windows::Win32::System::Com::{
+    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoUninitialize,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -26,102 +20,41 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{HRESULT, IUnknown, Interface, Ref, implement};
 
-use crate::audio::{Source, SourceKind};
+pub const RATE: u32 = 48_000;
+pub const CHANNELS: u16 = 2;
 
-const RATE: u32 = 48_000;
-const CHANNELS: u16 = 2;
-/// How often the watcher looks for Discord starting or quitting.
-const WATCH_EVERY: Duration = Duration::from_secs(2);
-
-/// Open the split System + Discord sources. `None` if process loopback isn't
-/// available (older Windows), so the caller can fall back to plain loopback.
-pub fn open_split() -> Option<(Arc<Source>, Arc<Source>)> {
-    // Prove process loopback works before committing to it.
-    let probe = Client::start(Weak::new(), std::process::id(), false);
-    if !probe.wait_ready() {
-        crate::paths::log("process loopback unavailable; recording system audio as one track");
-        return None;
-    }
-    drop(probe);
-
-    let system = Source::new_fed(SourceKind::System, RATE, CHANNELS);
-    let discord = Source::new_fed(SourceKind::Discord, RATE, CHANNELS);
-    let (sys_w, dis_w) = (Arc::downgrade(&system), Arc::downgrade(&discord));
-    std::thread::Builder::new()
-        .name("raven-discord-watch".into())
-        .spawn(move || watch(sys_w, dis_w))
-        .ok()?;
-    Some((system, discord))
+/// One packet from a capture: Windows' timestamp (QPC, 100 ns units; it
+/// ticks exactly 10 ms per packet, and jumps where the capture skipped),
+/// `AUDCLNT_BUFFERFLAGS_*`, and interleaved stereo samples.
+pub struct Packet {
+    pub qpc: u64,
+    pub flags: u32,
+    pub samples: Vec<f32>,
 }
 
-/// Keep both captures pointed at the current Discord process tree until the
-/// sources are dropped (recorders restarted or stopped).
-fn watch(system: Weak<Source>, discord: Weak<Source>) {
-    let own = std::process::id();
-    let mut target: Option<Option<u32>> = None; // None = not started yet
-    let mut clients: Vec<Client> = Vec::new();
-    let mut next_check = Instant::now();
-    while system.strong_count() > 0 && discord.strong_count() > 0 {
-        if Instant::now() >= next_check {
-            next_check = Instant::now() + WATCH_EVERY;
-            let pid = discord_root_pid();
-            if target != Some(pid) {
-                clients.clear(); // stops the old captures
-                crate::paths::log(match pid {
-                    Some(p) => format!("Discord running (pid {p}); recording it on its own track"),
-                    None => "Discord not running; Discord track idle".to_string(),
-                });
-                clients.push(Client::start(system.clone(), pid.unwrap_or(own), false));
-                if let Some(p) = pid {
-                    clients.push(Client::start(discord.clone(), p, true));
-                }
-                target = Some(pid);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-/// The top Discord process (the one whose parent isn't Discord), if running.
-/// Stable, PTB and Canary all count.
-fn discord_root_pid() -> Option<u32> {
-    const NAMES: [&str; 3] = ["discord.exe", "discordptb.exe", "discordcanary.exe"];
-    let mut procs: Vec<(u32, u32)> = Vec::new(); // (pid, parent) of Discord processes
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
-        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut ok = Process32FirstW(snap, &mut e).is_ok();
-        while ok {
-            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_ascii_lowercase();
-            if NAMES.contains(&name.as_str()) {
-                procs.push((e.th32ProcessID, e.th32ParentProcessID));
-            }
-            ok = Process32NextW(snap, &mut e).is_ok();
-        }
-        let _ = CloseHandle(snap);
-    }
-    procs.iter().find(|(_, parent)| !procs.iter().any(|(p, _)| p == parent)).map(|(pid, _)| *pid)
-}
+/// Set on a packet after a glitch: something was lost before it.
+pub const DISCONTINUITY: u32 = AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
 
 /// One running process-loopback capture, stopped on drop.
-struct Client {
+pub struct Client {
     stop: Arc<AtomicBool>,
     ready: crossbeam_channel::Receiver<bool>,
 }
 
 impl Client {
-    /// Capture `pid`'s process tree (`include`) or everything but it, pushing
-    /// into `sink`.
-    fn start(sink: Weak<Source>, pid: u32, include: bool) -> Self {
+    /// Capture `pid`'s process tree (`include`) or everything but it, handing
+    /// each packet to `sink` (on the capture's own thread) until it returns
+    /// false or the client is dropped.
+    pub fn start(pid: u32, include: bool, sink: impl FnMut(Packet) -> bool + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, ready) = crossbeam_channel::bounded(1);
         let stop2 = stop.clone();
+        let mut sink = sink;
         let spawned = std::thread::Builder::new().name(format!("raven-procloop-{pid}")).spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            if let Err(e) = run(&sink, pid, include, &stop2, &tx) {
+            if let Err(e) = run(pid, include, &stop2, &tx, &mut sink) {
                 crate::paths::log(format!("process loopback ({}{pid}): {e}", if include { "" } else { "all but " }));
                 let _ = tx.try_send(false);
             }
@@ -136,7 +69,7 @@ impl Client {
     }
 
     /// Wait for the capture to start; false if it failed.
-    fn wait_ready(&self) -> bool {
+    pub fn wait_ready(&self) -> bool {
         self.ready.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
     }
 }
@@ -147,7 +80,13 @@ impl Drop for Client {
     }
 }
 
-fn run(sink: &Weak<Source>, pid: u32, include: bool, stop: &AtomicBool, ready: &Sender<bool>) -> windows::core::Result<()> {
+fn run(
+    pid: u32,
+    include: bool,
+    stop: &AtomicBool,
+    ready: &crossbeam_channel::Sender<bool>,
+    sink: &mut dyn FnMut(Packet) -> bool,
+) -> windows::core::Result<()> {
     let client = activate(pid, include)?;
     let block = CHANNELS as u32 * 4;
     let format = WAVEFORMATEX {
@@ -174,25 +113,24 @@ fn run(sink: &Weak<Source>, pid: u32, include: bool, stop: &AtomicBool, ready: &
         client.Start()?;
         let _ = ready.try_send(true);
 
-        let mut silence: Vec<f32> = Vec::new();
-        while !stop.load(Ordering::SeqCst) {
+        'outer: while !stop.load(Ordering::SeqCst) {
             if WaitForSingleObject(event.0, 200) != WAIT_OBJECT_0 {
                 continue;
             }
-            let Some(source) = sink.upgrade() else { break };
             while capture.GetNextPacketSize()? > 0 {
                 let mut data: *mut u8 = std::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                let (mut frames, mut flags, mut qpc) = (0u32, 0u32, 0u64);
+                capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc as *mut u64))?;
                 let n = frames as usize * CHANNELS as usize;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    silence.resize(n, 0.0);
-                    source.push(&silence[..n]);
+                let samples = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                    vec![0.0; n]
                 } else {
-                    source.push(std::slice::from_raw_parts(data as *const f32, n));
-                }
+                    std::slice::from_raw_parts(data as *const f32, n).to_vec()
+                };
                 capture.ReleaseBuffer(frames)?;
+                if !sink(Packet { qpc, flags, samples }) {
+                    break 'outer;
+                }
             }
         }
         let _ = client.Stop();
@@ -212,7 +150,7 @@ impl Drop for OwnedEvent {
 
 /// Signals a channel when `ActivateAudioInterfaceAsync` finishes.
 #[implement(IActivateAudioInterfaceCompletionHandler)]
-struct Activated(Sender<()>);
+struct Activated(crossbeam_channel::Sender<()>);
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     fn ActivateCompleted(&self, _op: Ref<'_, IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
@@ -238,8 +176,8 @@ fn activate(pid: u32, include: bool) -> windows::core::Result<IAudioClient> {
     };
     // Windows releases the activation PROPVARIANT's blob itself once activation
     // is done, so freeing either one here corrupts the heap (tested). Hand over
-    // a COM-allocated blob and never free the PROPVARIANT (24 bytes, and this
-    // only runs when Discord starts or quits).
+    // a COM-allocated blob and never free the PROPVARIANT (24 bytes per
+    // capture started).
     let size = size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
     let pv: &'static mut PROPVARIANT = Box::leak(Box::default());
     unsafe {
@@ -264,5 +202,109 @@ fn activate(pid: u32, include: bool) -> windows::core::Result<IAudioClient> {
         op.GetActivateResult(&mut hr, &mut unk)?;
         hr.ok()?;
         unk.ok_or_else(|| windows::core::Error::from(HRESULT(0x8000_4005u32 as i32)))?.cast()
+    }
+}
+
+/// A running process: its parent and lowercase exe name ("chrome.exe").
+#[derive(Clone)]
+pub struct Proc {
+    pub parent: u32,
+    pub exe: String,
+}
+
+/// Every running process by pid.
+pub fn processes() -> HashMap<u32, Proc> {
+    let mut out = HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            let exe = String::from_utf16_lossy(&e.szExeFile[..len]).to_ascii_lowercase();
+            out.insert(e.th32ProcessID, Proc { parent: e.th32ParentProcessID, exe });
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// `pid`'s parent, grandparent, ... (nearest first, as far as they still run).
+pub fn ancestors(procs: &HashMap<u32, Proc>, mut pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    while let Some(p) = procs.get(&pid) {
+        if p.parent == 0 || p.parent == pid || out.contains(&p.parent) || out.len() > 64 || !procs.contains_key(&p.parent) {
+            break;
+        }
+        out.push(p.parent);
+        pid = p.parent;
+    }
+    out
+}
+
+/// The top process of `pid`'s app: walks up while the parent runs the same
+/// exe (Chrome's audio comes from a child of the main chrome.exe).
+pub fn app_root(procs: &HashMap<u32, Proc>, pid: u32) -> u32 {
+    let Some(exe) = procs.get(&pid).map(|p| p.exe.clone()) else { return pid };
+    let mut root = pid;
+    for a in ancestors(procs, pid) {
+        if procs.get(&a).is_some_and(|p| p.exe == exe) {
+            root = a;
+        } else {
+            break;
+        }
+    }
+    root
+}
+
+/// Lists the processes with an audio session on the default output device.
+pub struct Sessions {
+    manager: Option<IAudioSessionManager2>,
+}
+
+impl Sessions {
+    pub fn new() -> Self {
+        Self { manager: None }
+    }
+
+    /// Forget the device, so the next call picks up a new default output.
+    pub fn refresh(&mut self) {
+        self.manager = None;
+    }
+
+    /// Process ids with an audio session (the System Sounds session, which
+    /// belongs to no one process, is left out). Must run on a COM thread.
+    pub fn pids(&mut self) -> Vec<u32> {
+        let result = (|| -> windows::core::Result<Vec<u32>> {
+            if self.manager.is_none() {
+                unsafe {
+                    let device = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)?
+                        .GetDefaultAudioEndpoint(eRender, eConsole)?;
+                    self.manager = Some(device.Activate(CLSCTX_ALL, None)?);
+                }
+            }
+            let Some(manager) = self.manager.as_ref() else { return Ok(Vec::new()) };
+            let mut out = Vec::new();
+            unsafe {
+                let list = manager.GetSessionEnumerator()?;
+                for i in 0..list.GetCount()? {
+                    let control: IAudioSessionControl2 = list.GetSession(i)?.cast()?;
+                    if control.IsSystemSoundsSession() == S_OK {
+                        continue;
+                    }
+                    if let Ok(pid) = control.GetProcessId() {
+                        if pid != 0 && !out.contains(&pid) {
+                            out.push(pid);
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })();
+        result.unwrap_or_else(|_| {
+            self.manager = None;
+            Vec::new()
+        })
     }
 }

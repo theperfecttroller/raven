@@ -42,9 +42,11 @@ save two clips.
 
 - Per-monitor replay buffers, each with its own hotkey and on/off switch, plus
   an optional hotkey that clips every screen at once
-- Audio on **separate tracks**: System, Discord and Microphone, each with its
-  own volume in the player. The Discord track is only added when Discord made
-  a sound during the clip (can be turned off in Settings → Audio)
+- Audio on **separate tracks**: Discord, Spotify, System and Microphone, each
+  with its own volume in the player. System is split by app (game, browser,
+  "Other" for Windows sounds) under one foldable System slider. Choose which
+  apps get a track of their own in Settings → Audio. App tracks are only added
+  when the app made a sound during the clip
 - Library grouped by game/app (the list folds away), plus favorites, albums,
   tags, search and sort
 - Rename games and apps (e.g. "cs2" → "Counter-Strike 2"); later clips of the
