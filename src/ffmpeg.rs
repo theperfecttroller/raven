@@ -100,7 +100,7 @@ impl Encoder {
                     Quality::High => "23",
                     Quality::Ultra => "19",
                 };
-                vec!["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", cq, "-b:v", "0"]
+                vec!["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", cq, "-b:v", "0", "-bf", "0"]
             }
             Encoder::MediaFoundation => {
                 let q = match quality {
@@ -118,7 +118,7 @@ impl Encoder {
                     Quality::High => "22",
                     Quality::Ultra => "18",
                 };
-                vec!["-c:v", "libx264", "-preset", "veryfast", "-crf", crf]
+                vec!["-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-bf", "0"]
             }
         };
         let mut out: Vec<String> = v.into_iter().map(String::from).collect();
@@ -444,10 +444,13 @@ pub struct TrackMix {
 }
 
 /// Save an edited copy of a clip.
-/// - `range`: frame-accurate trim (re-encodes the video); `None` copies the
-///   video untouched.
+/// - `range`: frame-accurate trim. Only the stretch before the first
+///   keyframe in it is re-encoded when that piece can join the rest (see
+///   [`quick_trim`]); otherwise the whole video is. `None` copies the video
+///   untouched.
 /// - `mix`: per-track volumes (re-encodes the audio, keeping every track
 ///   separate and named); `None` copies the audio untouched.
+/// - `progress`: called with 0..1 as it goes.
 pub fn export(
     input: &Path,
     out: &Path,
@@ -455,8 +458,28 @@ pub fn export(
     mix: Option<&[TrackMix]>,
     encoder: Encoder,
     quality: Quality,
+    progress: &dyn Fn(f32),
 ) -> Result<()> {
-    let fps = 60;
+    let started = std::time::Instant::now();
+    if let Some((start, end)) = range {
+        match quick_trim(input, out, start, end, mix, encoder, quality, progress) {
+            Ok(Ok(())) => {
+                paths::log(format!(
+                    "trim of {}: quick ({:.1} s)",
+                    input.file_name().unwrap_or_default().to_string_lossy(),
+                    started.elapsed().as_secs_f64()
+                ));
+                return Ok(());
+            }
+            Ok(Err(why)) | Err(why) => {
+                paths::log(format!(
+                    "trim of {}: can't do it quickly ({why:#}), re-encoding all of it",
+                    input.file_name().unwrap_or_default().to_string_lossy()
+                ));
+                let _ = std::fs::remove_file(out);
+            }
+        }
+    }
     let mut c = ffmpeg();
     c.args(["-loglevel", "error"]);
     if let Some((start, end)) = range {
@@ -464,14 +487,37 @@ pub fn export(
     }
     c.arg("-i").arg(input).args(["-map", "0:v:0"]);
     if range.is_some() {
-        c.args(["-pix_fmt", "nv12"]).args(encoder.args(quality, fps)).args(["-bsf:v", BT709_TAGS]);
+        // Media Foundation's encoder works one frame at a time when fed a
+        // file (slower than real time here); x264 is several times faster.
+        let encoder = if encoder == Encoder::MediaFoundation { Encoder::X264 } else { encoder };
+        c.args(["-pix_fmt", "nv12"]).args(encoder.args(quality, 60)).args(["-bsf:v", BT709_TAGS]);
     } else {
         c.args(["-c:v", "copy"]);
     }
+    audio_args(&mut c, mix, 0);
+    c.args(["-map_metadata", "0", "-movflags", "+faststart"]).arg(out);
+    let length = range.map(|(s, e)| e - s);
+    run_with_progress(c, length, progress)?;
+    if range.is_some() {
+        paths::log(format!(
+            "trim of {}: re-encoded ({:.1} s)",
+            input.file_name().unwrap_or_default().to_string_lossy(),
+            started.elapsed().as_secs_f64()
+        ));
+    }
+    Ok(())
+}
+
+/// Map the audio tracks of input `input`: copied, or each at its volume
+/// from `mix` (named as before).
+fn audio_args(c: &mut Command, mix: Option<&[TrackMix]>, input: usize) {
     match mix {
         Some(tracks) if !tracks.is_empty() => {
-            let graph: Vec<String> =
-                tracks.iter().enumerate().map(|(i, t)| format!("[0:a:{i}]volume={:.3}[a{i}]", t.volume)).collect();
+            let graph: Vec<String> = tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| format!("[{input}:a:{i}]volume={:.3}[a{i}]", t.volume))
+                .collect();
             c.args(["-filter_complex", &graph.join(";")]);
             for (i, t) in tracks.iter().enumerate() {
                 c.args(["-map", &format!("[a{i}]")]);
@@ -482,13 +528,353 @@ pub fn export(
             c.args(["-c:a", "aac", "-b:a", "160k"]);
         }
         _ => {
-            c.args(["-map", "0:a?", "-c:a", "copy"]);
+            c.args(["-map", &format!("{input}:a?"), "-c:a", "copy"]);
         }
     }
-    c.args(["-map_metadata", "0", "-movflags", "+faststart"]).arg(out);
-    let output = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().context("run ffmpeg")?;
-    if !output.status.success() {
-        bail!("ffmpeg failed: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// Run ffmpeg, reporting how far it got through `length` seconds of output.
+fn run_with_progress(mut c: Command, length: Option<f64>, progress: &dyn Fn(f32)) -> Result<()> {
+    use std::io::{BufRead, Read};
+    c.args(["-progress", "pipe:1", "-nostats"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().context("run ffmpeg")?;
+    adopt(&child);
+    let mut stderr = child.stderr.take().context("ffmpeg stderr")?;
+    let errors = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    if let Some(stdout) = child.stdout.take() {
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let (Some(us), Some(len)) = (line.strip_prefix("out_time_us="), length) {
+                if let Ok(us) = us.trim().parse::<f64>() {
+                    progress((us / 1e6 / len.max(0.1)).clamp(0.0, 1.0) as f32);
+                }
+            }
+        }
+    }
+    let status = child.wait()?;
+    let errors = errors.join().unwrap_or_default();
+    if !status.success() {
+        bail!("ffmpeg failed: {errors}");
     }
     Ok(())
+}
+
+/// The video frames of a file, as ffmpeg's `framecrc` lists them.
+#[derive(Debug, Default, PartialEq)]
+struct VideoFrames {
+    /// Size and checksum of the codec setup (H.264 SPS/PPS); two pieces of
+    /// video can only be joined when it's the same.
+    setup: String,
+    /// Each frame's time in seconds from the start of the file (the timeline
+    /// `-ss` uses), in file order.
+    times: Vec<f64>,
+    keys: Vec<bool>,
+    /// Some frames are stored out of display order (B-frames).
+    reordered: bool,
+}
+
+impl VideoFrames {
+    fn scan(path: &Path) -> Result<Self> {
+        let out = ffmpeg()
+            .args(["-loglevel", "error", "-i"])
+            .arg(path)
+            .args(["-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("run ffmpeg")?;
+        if !out.status.success() {
+            bail!("ffmpeg couldn't list the frames: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Self::parse(&String::from_utf8_lossy(&out.stdout)).context("ffmpeg's frame list didn't make sense")
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut v = VideoFrames::default();
+        let mut tb = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("#extradata 0:") {
+                v.setup = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("#tb 0:") {
+                let (n, d) = rest.trim().split_once('/')?;
+                tb = Some(n.trim().parse::<f64>().ok()? / d.trim().parse::<f64>().ok()?);
+            } else if line.starts_with("0,") {
+                let f: Vec<&str> = line.split(',').map(str::trim).collect();
+                let (dts, pts) = (f.get(1)?.parse::<i64>().ok()?, f.get(2)?.parse::<i64>().ok()?);
+                // Flags are only written when they aren't plain "keyframe".
+                let key = match f.get(6).and_then(|x| x.strip_prefix("F=0x")) {
+                    Some(hex) => i64::from_str_radix(hex, 16).ok()? & 1 == 1,
+                    None => true,
+                };
+                v.reordered |= dts != pts;
+                v.times.push(pts as f64 * tb?);
+                v.keys.push(key);
+            }
+        }
+        (!v.times.is_empty()).then_some(v)
+    }
+
+    /// How many frames show in `[from, to)`, give or take half a frame.
+    #[cfg(test)]
+    fn count_between(&self, from: f64, to: f64, half: f64) -> usize {
+        self.times.iter().filter(|t| **t >= from - half && **t < to - half).count()
+    }
+}
+
+/// Quote a path for an ffmpeg concat list.
+fn concat_entry(path: &Path) -> String {
+    format!("file '{}'\n", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// Trim by re-encoding only the frames before the first keyframe in the
+/// range and copying everything from that keyframe on, which takes seconds
+/// instead of re-encoding the whole clip. That only works when the
+/// re-encoded piece comes out with the same codec setup as the clip (clips
+/// Raven recorded with this PC's encoder), which is checked. `Ok(Err(why))`
+/// when it can't be done this way.
+#[allow(clippy::too_many_arguments)]
+fn quick_trim(
+    input: &Path,
+    out: &Path,
+    start: f64,
+    end: f64,
+    mix: Option<&[TrackMix]>,
+    encoder: Encoder,
+    quality: Quality,
+    progress: &dyn Fn(f32),
+) -> Result<Result<(), anyhow::Error>> {
+    let src = VideoFrames::scan(input)?;
+    if src.reordered {
+        return Ok(Err(anyhow::anyhow!("the video has B-frames")));
+    }
+    let n = src.times.len();
+    let frame = if n > 1 { (src.times[n - 1] - src.times[0]) / (n - 1) as f64 } else { 1.0 / 60.0 };
+    let half = frame / 2.0;
+    let Some(first) = src.times.iter().position(|t| *t >= start - half) else {
+        return Ok(Err(anyhow::anyhow!("the range is past the end")));
+    };
+    let Some(key) = (first..n).find(|&i| src.keys[i] && src.times[i] < end - half) else {
+        return Ok(Err(anyhow::anyhow!("no keyframe in the range")));
+    };
+    let key_at = src.times[key];
+    let mut begin = key;
+
+    // Pieces next to the output, removed however this ends.
+    struct Pieces(Vec<PathBuf>);
+    impl Drop for Pieces {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let head = out.with_extension("head.mp4");
+    let tail = out.with_extension("tail.mp4");
+    let list = out.with_extension("list.txt");
+    let _pieces = Pieces(vec![head.clone(), tail.clone(), list.clone()]);
+    let run = |c: &mut Command| -> Result<()> {
+        let o = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().context("run ffmpeg")?;
+        if !o.status.success() {
+            bail!("ffmpeg failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+        }
+        Ok(())
+    };
+
+    let mut entries = String::new();
+    if key > first {
+        // The frames before the keyframe, re-encoded on their own.
+        run(ffmpeg()
+            .args(["-loglevel", "error", "-ss", &format!("{start:.6}"), "-i"])
+            .arg(input)
+            .args(["-t", &format!("{:.6}", key_at - start - half / 2.0)])
+            .args(["-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-pix_fmt", "nv12"])
+            .args(encoder.args(quality, 60))
+            .args(["-bsf:v", BT709_TAGS])
+            .arg(&head))?;
+        let h = VideoFrames::scan(&head)?;
+        if h.setup != src.setup {
+            return Ok(Err(anyhow::anyhow!("the re-encoded start doesn't match the clip's codec setup")));
+        }
+        // ffmpeg keeps the frame on screen at `start`, which may be one more
+        // than `first` guessed (more where the recording dropped frames).
+        // Whatever it kept is where the video starts.
+        let kept = h.times.len();
+        if h.reordered || kept == 0 || kept > key || kept > key - first + 3 {
+            return Ok(Err(anyhow::anyhow!("the re-encoded start has {kept} frames, expected about {}", key - first)));
+        }
+        begin = key - kept;
+        entries.push_str(&concat_entry(&head));
+    }
+    // The audio starts with the first frame, so they stay in sync.
+    let video_start = src.times[begin];
+    let wanted = (begin..n).filter(|&i| src.times[i] < end - half).count();
+    progress(0.5);
+    // Everything from the keyframe on, copied as it is.
+    run(ffmpeg()
+        .args(["-loglevel", "error", "-i"])
+        .arg(input)
+        .args(["-ss", &format!("{:.6}", key_at - half), "-to", &format!("{:.6}", end - half)])
+        .args(["-map", "0:v:0", "-an", "-c", "copy"])
+        .arg(&tail))?;
+    entries.push_str(&concat_entry(&tail));
+    std::fs::write(&list, entries)?;
+    progress(0.7);
+
+    let mut c = ffmpeg();
+    c.args(["-loglevel", "error", "-f", "concat", "-safe", "0", "-i"]).arg(&list);
+    c.args(["-ss", &format!("{video_start:.6}"), "-to", &format!("{end:.6}"), "-i"]).arg(input);
+    c.args(["-map", "0:v:0", "-c:v", "copy"]);
+    audio_args(&mut c, mix, 1);
+    c.args(["-map_metadata", "1", "-movflags", "+faststart"]).arg(out);
+    run(&mut c)?;
+    progress(0.9);
+
+    let got = VideoFrames::scan(out)?;
+    if got.reordered || got.times.len().abs_diff(wanted) > 1 {
+        return Ok(Err(anyhow::anyhow!("the result has {} frames, not {wanted}", got.times.len())));
+    }
+    Ok(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_framecrc() {
+        let text = "#extradata 0:       42, 0x3e7e0dd6\n#software: Lavf\n#tb 0: 1/15360\n#media_type 0: video\n\
+                    0,        113,        113,      256,    73350, 0x83604c64\n\
+                    0,        369,        369,      256,     2605, 0xe4f1b38f, F=0x0\n\
+                    0,        625,        625,      256,     2605, 0xe4f1b38f, F=0x1\n";
+        let v = VideoFrames::parse(text).unwrap();
+        assert_eq!(v.setup, "42, 0x3e7e0dd6");
+        assert_eq!(v.keys, vec![true, false, true]);
+        assert!((v.times[0] - 113.0 / 15360.0).abs() < 1e-9);
+        assert!(!v.reordered);
+        let b = VideoFrames::parse("#tb 0: 1/60\n0, 0, 1, 1, 10, 0x0\n0, 1, 0, 1, 10, 0x0, F=0x0\n").unwrap();
+        assert!(b.reordered);
+        assert!(VideoFrames::parse("#tb 0: 1/60\n").is_none());
+    }
+
+    #[test]
+    fn quotes_concat_paths() {
+        assert_eq!(concat_entry(Path::new(r"D:\Clips\Assassin's Creed\a.mp4")), "file 'D:\\Clips\\Assassin'\\''s Creed\\a.mp4'\n");
+    }
+
+    /// A 12 s test clip like Raven records: 60 fps, a keyframe every second,
+    /// no B-frames, two named audio tracks. `None` when ffmpeg isn't here
+    /// (GitHub's build machine).
+    fn test_clip(dir: &Path, encoder: Encoder) -> Option<PathBuf> {
+        let clip = dir.join("source.mp4");
+        let made = ffmpeg()
+            .args(["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=60:duration=12"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=12", "-f", "lavfi", "-i", "sine=frequency=880:duration=12"])
+            .args(["-map", "0:v", "-map", "1:a", "-map", "2:a", "-pix_fmt", "nv12"])
+            .args(encoder.args(Quality::High, 60))
+            .args(["-bsf:v", BT709_TAGS, "-c:a", "aac"])
+            .args(["-metadata:s:a:0", "handler_name=System", "-metadata:s:a:1", "handler_name=Discord"])
+            .arg(&clip)
+            .output()
+            .ok()?;
+        made.status.success().then_some(clip)
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("raven-trim-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn quick_trim_keeps_every_frame() {
+        let dir = scratch("quick");
+        let Some(src) = test_clip(&dir, Encoder::X264) else {
+            println!("no ffmpeg with x264 here; skipped");
+            return;
+        };
+        let frames = VideoFrames::scan(&src).unwrap();
+        assert_eq!(probe(&src).unwrap().tracks, ["System", "Discord"]);
+        let out = dir.join("out.mp4");
+        // From mid-second to mid-second: 2.5..9.25 s is 405 frames.
+        let mix = [TrackMix { name: "System".into(), volume: 0.5 }, TrackMix { name: "Discord".into(), volume: 1.0 }];
+        for m in [None, Some(&mix[..])] {
+            let r = quick_trim(&src, &out, 2.5, 9.25, m, Encoder::X264, Quality::High, &|_| {}).unwrap();
+            assert!(r.is_ok(), "{r:?}");
+            let got = VideoFrames::scan(&out).unwrap();
+            let want = frames.count_between(2.5, 9.25, 1.0 / 120.0);
+            assert_eq!(want, 405);
+            assert!(got.times.len().abs_diff(want) <= 1, "{} frames", got.times.len());
+            // Evenly spaced, starting at 0: the join doesn't stutter.
+            for w in got.times.windows(2) {
+                assert!((w[1] - w[0] - 1.0 / 60.0).abs() < 0.002, "gap {:.4} at {:.3}", w[1] - w[0], w[0]);
+            }
+            let info = probe(&out).unwrap();
+            assert_eq!(info.tracks, ["System", "Discord"]);
+            assert!((info.duration - 6.75).abs() < 0.1, "{}", info.duration);
+            // Decodes without errors.
+            let check = ffmpeg().args(["-v", "error", "-i"]).arg(&out).args(["-f", "null", "-"]).output().unwrap();
+            assert!(check.stderr.is_empty(), "{}", String::from_utf8_lossy(&check.stderr));
+        }
+        // Starting exactly on a keyframe: nothing to re-encode.
+        assert!(quick_trim(&src, &out, 3.0, 5.0, None, Encoder::X264, Quality::High, &|_| {}).unwrap().is_ok());
+        assert!(VideoFrames::scan(&out).unwrap().times.len().abs_diff(120) <= 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clip whose codec setup the encoder can't match is re-encoded whole,
+    /// with the same result.
+    #[test]
+    fn falls_back_to_a_full_re_encode() {
+        let dir = scratch("full");
+        let Some(src) = test_clip(&dir, Encoder::X264) else {
+            println!("no ffmpeg with x264 here; skipped");
+            return;
+        };
+        // Different quality → different x264 settings in the setup? Not
+        // necessarily, so force a mismatch with a different profile instead.
+        let other = dir.join("baseline.mp4");
+        let made = ffmpeg()
+            .args(["-loglevel", "error", "-i"])
+            .arg(&src)
+            .args(["-map", "0", "-c:v", "libx264", "-profile:v", "baseline", "-g", "60", "-c:a", "copy"])
+            .arg(&other)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let out = dir.join("out.mp4");
+        let r = quick_trim(&other, &out, 2.5, 9.25, None, Encoder::X264, Quality::High, &|_| {}).unwrap();
+        assert!(r.is_err(), "the setups differ, so it can't be quick");
+        let seen = std::cell::RefCell::new(Vec::new());
+        export(&other, &out, Some((2.5, 9.25)), None, Encoder::X264, Quality::High, &|f| seen.borrow_mut().push(f)).unwrap();
+        let seen = seen.into_inner();
+        assert!(VideoFrames::scan(&out).unwrap().times.len().abs_diff(405) <= 1);
+        assert!(seen.iter().any(|f| *f > 0.5), "progress was reported: {seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Trims a real clip (`RAVEN_TEST_CLIP`) with this PC's encoder into
+    /// `RAVEN_TEST_OUT` and checks the frames. Only when asked.
+    #[test]
+    #[ignore]
+    fn trims_a_real_clip() {
+        let src = PathBuf::from(std::env::var("RAVEN_TEST_CLIP").expect("RAVEN_TEST_CLIP"));
+        let out = PathBuf::from(std::env::var("RAVEN_TEST_OUT").expect("RAVEN_TEST_OUT"));
+        let encoder = resolve_encoder(EncoderChoice::Auto);
+        let frames = VideoFrames::scan(&src).unwrap();
+        let (start, end) = (10.3, frames.times.last().unwrap() - 4.9);
+        let t = std::time::Instant::now();
+        export(&src, &out, Some((start, end)), None, encoder, Quality::High, &|p| println!("progress {p:.2}")).unwrap();
+        println!("{encoder:?}: {:.1} s for {:.1} s of clip", t.elapsed().as_secs_f64(), end - start);
+        let got = VideoFrames::scan(&out).unwrap();
+        let want = frames.count_between(start, end, 1.0 / 120.0);
+        println!("frames: {} (source has {want} in the range)", got.times.len());
+        assert!(got.times.len().abs_diff(want) <= 3, "the frame on screen at the start may come along");
+        let check = ffmpeg().args(["-v", "error", "-i"]).arg(&out).args(["-f", "null", "-"]).output().unwrap();
+        assert!(check.stderr.is_empty(), "{}", String::from_utf8_lossy(&check.stderr));
+        println!("tracks: {:?}", probe(&out).unwrap().tracks);
+    }
 }

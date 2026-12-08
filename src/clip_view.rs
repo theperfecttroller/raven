@@ -75,6 +75,8 @@ pub struct ClipView {
     app_input: Entity<InputState>,
     tag_input: Entity<InputState>,
     busy: Option<String>,
+    /// Height of the video box: the video's shape at the width it gets.
+    player_h: Pixels,
     /// Video fills the screen; the rest of the editor is hidden.
     fullscreen: bool,
     /// Fullscreen controls stay visible until this time (while playing).
@@ -250,6 +252,7 @@ impl ClipView {
             app_input,
             tag_input,
             busy: None,
+            player_h: px(440.),
             fullscreen: false,
             controls_until: Instant::now(),
             controls_shown: true,
@@ -628,13 +631,19 @@ impl ClipView {
         let quality = self.settings.quality;
         let encoder_choice = self.settings.encoder;
         let encoder = self.encoder;
+        // Progress in tenths of a percent, shown on the "Saving…" label.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let report = {
+            let done = done.clone();
+            move |f: f32| done.store((f * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed)
+        };
         let job = cx.background_executor().spawn(async move {
             let encoder = encoder.unwrap_or_else(|| ffmpeg::resolve_encoder(encoder_choice));
             let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let dir = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
             if replace {
                 let tmp = dir.join(format!("{stem}.edit-tmp.mp4"));
-                ffmpeg::export(&src, &tmp, range, mix.as_deref(), encoder, quality)?;
+                ffmpeg::export(&src, &tmp, range, mix.as_deref(), encoder, quality, &report)?;
                 // Give the old file to the Recycle Bin rather than deleting it.
                 shell::recycle(&src)?;
                 std::fs::rename(&tmp, &src)?;
@@ -647,11 +656,30 @@ impl ClipView {
                     out = dir.join(format!("{stem} ({suffix} {n}).mp4"));
                     n += 1;
                 }
-                ffmpeg::export(&src, &out, range, mix.as_deref(), encoder, quality)?;
+                ffmpeg::export(&src, &out, range, mix.as_deref(), encoder, quality, &report)?;
                 let new_id = library.lock().add_derived(id, &out)?;
                 Ok(Some(new_id))
             }
         });
+        let ticker = cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            let pct = done.load(std::sync::atomic::Ordering::Relaxed) / 10;
+            let still_saving = this.update(cx, |this, cx| {
+                if this.busy.is_none() {
+                    return false;
+                }
+                let label = if pct > 0 { format!("Saving… {pct}%") } else { "Saving…".to_string() };
+                if this.busy.as_deref() != Some(label.as_str()) {
+                    this.busy = Some(label);
+                    cx.notify();
+                }
+                true
+            });
+            if !matches!(still_saving, Ok(true)) {
+                break;
+            }
+        });
+        self._tasks.push(ticker);
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -908,7 +936,7 @@ impl ClipView {
                     .id("video")
                     .relative()
                     .w_full()
-                    .h(px(440.))
+                    .h(self.player_h)
                     .rounded_lg()
                     .overflow_hidden()
                     .bg(gpui_kit::black())
@@ -993,6 +1021,7 @@ impl ClipView {
                     .child(
                         h_flex()
                             .gap_2()
+                            .flex_wrap()
                             .child(button("set-start").label("Start here").ghost().small().on_click(cx.listener(|this, _, window, cx| {
                                 let (_, e) = this.trim_range(cx);
                                 let p = this.position.min(e - 0.5).max(0.0) as f32;
@@ -1049,7 +1078,7 @@ impl ClipView {
                 let open = self.group_open;
                 let header = self
                     .volume_row(("group-mute", 0usize), "System".into(), self.group_on, &slider, cx.listener(|this, _, _, cx| this.toggle_group(cx)), cx)
-                    .child(
+                    .child(div().w(px(24.)).flex().justify_center().child(
                         button("group-open")
                             .icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
                             .ghost()
@@ -1059,7 +1088,7 @@ impl ClipView {
                                 this.group_open = !this.group_open;
                                 cx.notify();
                             })),
-                    );
+                    ));
                 rows.push(header.into_any_element());
                 if open {
                     for &m in &members {
@@ -1067,6 +1096,7 @@ impl ClipView {
                         let on = self.tracks_on.get(m).copied().unwrap_or(true);
                         let label = tracks[m].strip_prefix(crate::recorder::SYSTEM_PREFIX).unwrap_or(&tracks[m]).to_string();
                         let row = self.volume_row(("track", m), label, on, &slider, cx.listener(move |this, _, _, cx| this.toggle_track(m, cx)), cx);
+                        let row = row.child(div().w(px(24.)));
                         rows.push(div().pl_6().child(row).into_any_element());
                     }
                 }
@@ -1075,6 +1105,7 @@ impl ClipView {
             let Some(slider) = self.track_vol.get(i).cloned() else { continue };
             let on = self.tracks_on.get(i).copied().unwrap_or(true);
             let row = self.volume_row(("track", i), name.clone(), on, &slider, cx.listener(move |this, _, _, cx| this.toggle_track(i, cx)), cx);
+            let row = row.when(self.group_vol.is_some(), |r| r.child(div().w(px(24.))));
             rows.push(row.into_any_element());
         }
         v_flex()
@@ -1138,13 +1169,15 @@ impl ClipView {
             )
     }
 
-    fn render_details(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Title, game, tags, albums and sharing: a 300 px column beside the
+    /// player, or the full width under it when `below`.
+    fn render_details(&mut self, below: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let clip = self.clip.clone();
         let label = |t: &str| div().text_xs().font_semibold().text_color(theme.muted_foreground).child(t.to_string());
         v_flex()
-            .w(px(300.))
-            .flex_none()
+            .when(below, |d| d.w_full())
+            .when(!below, |d| d.w(px(300.)).flex_none())
             .gap_3()
             .child(v_flex().gap_1().child(label("TITLE")).child(Input::new(&self.title_input).small()))
             .child(v_flex().gap_1().child(label("GAME / APP")).child(Input::new(&self.app_input).small()))
@@ -1250,10 +1283,35 @@ impl ClipView {
 }
 
 impl Render for ClipView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.fullscreen {
             return self.render_fullscreen(cx);
         }
+        // Side by side the player and the 300 px details need about 1180 px
+        // of window (with the sidebar); narrower, the details go below.
+        let viewport = window.viewport_size();
+        let stacked = viewport.width < px(1180.);
+        // The video box takes the video's shape at the width it gets (window
+        // minus sidebar and padding, minus the details beside it), up to 70%
+        // of the window's height.
+        let width = viewport.width - px(232. + 48.) - if stacked { px(0.) } else { px(24. + 300.) };
+        let (vw, vh) = self.info.size;
+        let shape = if vw > 0 && vh > 0 { vh as f32 / vw as f32 } else { 9.0 / 16.0 };
+        self.player_h = (width * shape).min(viewport.height * 0.7).max(px(200.));
+        let player = div()
+            .flex_1()
+            .min_w(px(400.))
+            .when(stacked, |d| d.w_full())
+            // Clicking anywhere on the player gives it the keyboard
+            // (Space, arrows, F).
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
+            .child(self.render_player(cx));
+        let details = self.render_details(stacked, cx);
+        let body = if stacked {
+            v_flex().gap_6().child(player).child(details).into_any_element()
+        } else {
+            h_flex().gap_6().items_start().child(player).child(details).into_any_element()
+        };
         div()
             .id("clip-view")
             .track_focus(&self.focus)
@@ -1274,21 +1332,7 @@ impl Render for ClipView {
                         ))
                         .child(div().text_lg().font_bold().overflow_hidden().text_ellipsis().whitespace_nowrap().child(self.clip.title.clone())),
                 )
-                .child(
-                    h_flex()
-                        .gap_6()
-                        .items_start()
-                        .child(
-                            // Clicking anywhere on the player gives it the keyboard
-                            // (Space, arrows, F).
-                            div()
-                                .flex_1()
-                                .min_w(px(400.))
-                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
-                                .child(self.render_player(cx)),
-                        )
-                        .child(self.render_details(cx)),
-                ),
+                .child(body),
         )
         .into_any_element()
     }

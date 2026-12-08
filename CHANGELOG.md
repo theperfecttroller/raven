@@ -4,6 +4,12 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.10.3
+
+- **Much faster trims:** trimming a clip now takes a few seconds instead of longer than the clip itself. Raven re-encodes only the moment before the first keyframe and copies the rest untouched. Clips it can't do that with (like ones imported from Medal) are re-encoded on the CPU, which is still several times faster than before.
+- Saving an edit shows how far along it is.
+- **Small windows:** the clip page puts the details under the video when the window is narrow, instead of cutting them off, and the video box now matches the video's shape. Game and album pages keep their search and sort controls on screen, and long names get shortened with "…".
+
 ## 0.10.2
 
 - **Clip sound on more PCs:** Raven now plays the clip sound through its own audio stream, the same way it records, instead of Windows' simple sound player. That player stayed silent on some PCs even though Windows said it had played.

@@ -1350,69 +1350,86 @@ impl RavenApp {
         let album_id = if let Page::Album(id) = self.page { Some(id) } else { None };
         let _ = window;
 
-        v_flex()
-            .size_full()
+        // Title (and Rename / Delete album) on the left; search, sort and the
+        // folder button on the right, or on a row of their own below when
+        // the window is too narrow for both.
+        let narrow = window.viewport_size().width < px(1150.);
+        let heading = h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_3()
+            .items_center()
             .child(
-                h_flex()
-                    .px_6()
-                    .pb_4()
-                    .gap_3()
-                    .items_center()
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_xl().font_bold().overflow_hidden().text_ellipsis().whitespace_nowrap().child(self.page_title()))
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .child(div().text_xl().font_bold().child(self.page_title()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{} clip{} · {}", clips.len(), if clips.len() == 1 { "" } else { "s" }, fmt_size(total))),
-                            ),
-                    )
-                    // Albums and games can be renamed from their page.
-                    .when(matches!(self.page, Page::Album(_) | Page::App(_)), |d| {
-                        d.when(self.renaming_album, |d| d.child(div().w(px(180.)).child(Input::new(&self.album_rename).small())))
-                            .child(
-                                button("rename-page").label("Rename").ghost().small().on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.renaming_album = !this.renaming_album;
-                                        if this.renaming_album {
-                                            let current = this.page_title();
-                                            this.album_rename.update(cx, |s, cx| {
-                                                s.set_value(current, window, cx);
-                                                s.focus(window, cx);
-                                            });
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                    })
-                    .when_some(album_id, |d, id| {
-                        d
-                            .child(button("delete-album").label("Delete album").ghost().small().on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    let _ = this.library.lock().delete_album(id);
-                                    this.page = Page::All;
-                                    this.reload(cx);
-                                    window.push_notification(
-                                        Notification::info("Album deleted. Its clips are still in your library."),
-                                        cx,
-                                    );
-                                },
-                            )))
-                    })
-                    .child(div().w(px(260.)).child(Input::new(&self.search).small().cleanable(true).prefix(Icon::new(IconName::Search).size_4())))
-                    .child(Self::dropdown(&self.sort_select, 150.))
-                    .child(
-                        button("open-folder")
-                            .icon(IconName::FolderOpen)
-                            .ghost()
-                            .small()
-                            .tooltip("Open clips folder")
-                            .on_click(cx.listener(|this, _, _, _| shell::open_folder(&this.settings.clips_dir))),
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(format!("{} clip{} · {}", clips.len(), if clips.len() == 1 { "" } else { "s" }, fmt_size(total))),
                     ),
             )
+            // Albums and games can be renamed from their page.
+            .when(matches!(self.page, Page::Album(_) | Page::App(_)), |d| {
+                d.when(self.renaming_album, |d| d.child(div().w(px(180.)).flex_none().child(Input::new(&self.album_rename).small())))
+                    .child(
+                        button("rename-page").label("Rename").ghost().small().flex_none().on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.renaming_album = !this.renaming_album;
+                                if this.renaming_album {
+                                    let current = this.page_title();
+                                    this.album_rename.update(cx, |s, cx| {
+                                        s.set_value(current, window, cx);
+                                        s.focus(window, cx);
+                                    });
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+            })
+            .when_some(album_id, |d, id| {
+                d.child(button("delete-album").label("Delete album").ghost().small().flex_none().on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        let _ = this.library.lock().delete_album(id);
+                        this.page = Page::All;
+                        this.reload(cx);
+                        window.push_notification(Notification::info("Album deleted. Its clips are still in your library."), cx);
+                    },
+                )))
+            });
+        let controls = h_flex()
+            .gap_3()
+            .items_center()
+            .when(narrow, |d| d.w_full())
+            .child(
+                div()
+                    .when(narrow, |d| d.flex_1())
+                    .when(!narrow, |d| d.w(px(260.)).flex_none())
+                    .child(Input::new(&self.search).small().cleanable(true).prefix(Icon::new(IconName::Search).size_4())),
+            )
+            .child(Self::dropdown(&self.sort_select, 150.))
+            .child(
+                button("open-folder")
+                    .icon(IconName::FolderOpen)
+                    .flex_none()
+                    .ghost()
+                    .small()
+                    .tooltip("Open clips folder")
+                    .on_click(cx.listener(|this, _, _, _| shell::open_folder(&this.settings.clips_dir))),
+            );
+        let header = if narrow {
+            v_flex().px_6().pb_4().gap_3().child(heading).child(controls).into_any_element()
+        } else {
+            h_flex().px_6().pb_4().gap_3().items_center().child(heading).child(controls).into_any_element()
+        };
+
+        v_flex()
+            .size_full()
+            .child(header)
             .when(!self.selected.is_empty(), |d| d.child(self.render_selection_bar(clips.len(), cx)))
             .child(if clips.is_empty() {
                 v_flex()
@@ -1431,6 +1448,8 @@ impl RavenApp {
                             .filter_map(|m| m.hotkey.map(|h| h.display()))
                             .collect();
                         format!("No clips yet. Press {} to save the last {} seconds.", keys.join(" / "), self.settings.clip_secs)
+                    } else if album_id.is_some() && self.search.read(cx).value().is_empty() {
+                        "No clips in this album yet. Add one from its page, under Albums.".to_string()
                     } else {
                         "Nothing matches.".to_string()
                     }))

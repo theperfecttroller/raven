@@ -651,3 +651,37 @@ fn unique_path(dir: &Path, file: &Path) -> PathBuf {
         .find(|p| !p.exists())
         .unwrap_or(first)
 }
+
+#[cfg(test)]
+mod tests {
+    /// Fills a test library (in `RAVEN_DATA_DIR`) with the clips in
+    /// `RAVEN_SEED_CLIPS\<game>\*.mp4`, plus albums, tags and a long title,
+    /// for looking at the UI. Only when asked.
+    #[test]
+    #[ignore]
+    fn seed_test_library() {
+        let data = std::env::var("RAVEN_DATA_DIR").expect("RAVEN_DATA_DIR");
+        assert!(!data.is_empty() && !data.to_lowercase().contains("appdata"), "not the real library");
+        let root = std::path::PathBuf::from(std::env::var("RAVEN_SEED_CLIPS").expect("RAVEN_SEED_CLIPS"));
+        let mut lib = super::Library::open().unwrap();
+        let mut ids = Vec::new();
+        for game in std::fs::read_dir(&root).unwrap().flatten().filter(|e| e.path().is_dir()) {
+            for clip in std::fs::read_dir(game.path()).unwrap().flatten() {
+                if clip.path().extension().is_some_and(|e| e == "mp4") {
+                    let app = game.file_name().to_string_lossy().to_string();
+                    ids.push(lib.add_clip(&clip.path(), &app, r"\.\DISPLAY1").unwrap());
+                }
+            }
+        }
+        assert!(!ids.is_empty(), "no clips in {}", root.display());
+        let good = lib.create_album("good clips").unwrap();
+        lib.create_album("an album with a really quite long name for a sidebar").unwrap();
+        lib.set_in_album(ids[0], good, true).unwrap();
+        lib.set_title(ids[0], "A very long clip title that goes on and on to see how it fits everywhere it shows").unwrap();
+        for t in ["clutch", "ace", "funny moment with friends", "1v5"] {
+            lib.add_tag(ids[0], t).unwrap();
+        }
+        lib.set_favorite(ids[ids.len() - 1], true).unwrap();
+        println!("added {} clips", ids.len());
+    }
+}
