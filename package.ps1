@@ -152,12 +152,15 @@ if ($running) {
 
 if ($Publish) {
     if (-not $Notes) { $Notes = "Raven $version. Download $name.zip, unzip it and run raven.exe (see README.txt inside)." }
+    # Through a file: Windows PowerShell mangles quotes inside arguments to gh.
+    $notesFile = Join-Path $out 'notes.md'
+    [IO.File]::WriteAllText($notesFile, $Notes, (New-Object Text.UTF8Encoding $false))
 
     if ($Beta) {
         # GitHub's "latest release" (what the updater asks for) skips
         # pre-releases, and the clip host isn't touched.
         Write-Host "Creating GitHub pre-release $tag..."
-        gh release create $tag $zip --title "Raven $version (beta)" --notes $Notes --prerelease
+        gh release create $tag $zip --title "Raven $version (beta)" --notes-file $notesFile --prerelease
         if ($LASTEXITCODE -ne 0) { throw 'Creating the GitHub pre-release failed.' }
         Write-Host "Raven $version is up as a beta. Raven doesn't offer it as an update; download it from the release page."
         return
@@ -176,7 +179,7 @@ if ($Publish) {
     Invoke-Wrangler r2 object put "$bucket/releases/$name.zip" --file $zip --remote --content-type application/zip | Out-Null
 
     Write-Host "Creating GitHub release $tag..."
-    gh release create $tag $zip --title "Raven $version" --notes $Notes
+    gh release create $tag $zip --title "Raven $version" --notes-file $notesFile
     if ($LASTEXITCODE -ne 0) { throw 'Creating the GitHub release failed.' }
 
     $manifest = Join-Path $out 'latest.json'
