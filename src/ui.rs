@@ -80,6 +80,10 @@ pub struct RavenApp {
     /// The clips the library grid is showing, in order (rows are built
     /// lazily from it).
     grid: Vec<Clip>,
+    /// Clips being saved right now (key, game): placeholder cards lead the grid.
+    saving: Vec<(u64, String)>,
+    /// Their games, for the ones leading the grid on this page.
+    grid_saving: Vec<String>,
     albums: Vec<Album>,
     statuses: Vec<(Monitor, RecStatus)>,
     page: Page,
@@ -456,6 +460,8 @@ impl RavenApp {
             clips: Vec::new(),
             trash: Vec::new(),
             grid: Vec::new(),
+            saving: Vec::new(),
+            grid_saving: Vec::new(),
             albums: Vec::new(),
             statuses: Vec::new(),
             page: Page::All,
@@ -677,6 +683,14 @@ impl RavenApp {
 
     fn handle_event(&mut self, ev: AppEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
+            AppEvent::ClipSaving { key, app } => {
+                self.saving.push((key, app));
+                cx.notify();
+            }
+            AppEvent::ClipSettled(key) => {
+                self.saving.retain(|(k, _)| *k != key);
+                cx.notify();
+            }
             AppEvent::ClipSaved(id) => {
                 self.reload(cx);
                 let name = self.clips.iter().find(|c| c.id == id).map(|c| c.app.clone()).unwrap_or_default();
@@ -1067,6 +1081,59 @@ impl RavenApp {
         self.render_card_el(clip, cx).into_any_element()
     }
 
+    /// Stand-in for the `i`th clip still saving: a pulsing card the size of
+    /// a real one, which the clip takes the place of once it's in.
+    fn render_saving_card(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let app = self.grid_saving.get(i).cloned().unwrap_or_default();
+        v_flex()
+            .id(("saving-card", i))
+            .w(px(CARD_W))
+            .flex_none()
+            .rounded_lg()
+            .overflow_hidden()
+            .bg(theme.secondary)
+            .border_2()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(142.))
+                    .child(skeleton::Skeleton::new().absolute().inset_0().size_full())
+                    .child(
+                        v_flex()
+                            .absolute()
+                            .inset_0()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(spinner::Spinner::new().color(theme.muted_foreground))
+                            .child("Saving…"),
+                    ),
+            )
+            .child(
+                // Same rows and heights as a real card's details.
+                v_flex()
+                    .p_2()
+                    .gap_0p5()
+                    .child(h_flex().h(px(22.)).items_center().child(skeleton::Skeleton::new().w(px(150.)).h(px(12.)).rounded_sm()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(app),
+                    )
+                    .child(h_flex().h(px(26.)).pt_1().items_center().child(skeleton::Skeleton::new().w(px(90.)).h(px(10.)).rounded_sm())),
+            )
+            .into_any_element()
+    }
+
     /// A settings dropdown. Picking an entry applies `set` (restarting capture
     /// if `restart`).
     fn setting_select<T: Copy + PartialEq + 'static>(
@@ -1106,15 +1173,25 @@ impl RavenApp {
             .child(label)
     }
 
-    /// "GAMES & APPS", clickable to fold the list away (it gets long).
-    fn games_header(&self, count: usize, cx: &mut Context<Self>) -> AnyElement {
-        let collapsed = self.settings.games_collapsed;
+    /// A sidebar section title ("GAMES & APPS", "ALBUMS"), clickable to fold
+    /// its list away. `extra` sits just before the chevron (the new-album button).
+    fn fold_header(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        what: &'static str,
+        count: usize,
+        collapsed: bool,
+        toggle: fn(&mut Settings),
+        extra: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         h_flex()
-            .id("games-header")
+            .id(id)
+            .h(px(32.))
             .px_2()
-            .pt_3()
-            .pb_1()
+            .pt_2()
             .gap_1()
             .items_center()
             .rounded_md()
@@ -1123,14 +1200,47 @@ impl RavenApp {
             .font_semibold()
             .text_color(theme.muted_foreground)
             .hover(|d| d.text_color(theme.sidebar_foreground))
-            .child(div().flex_1().child("GAMES & APPS"))
+            .child(div().flex_1().child(label))
             .when(collapsed, |d| d.child(count.to_string()))
+            .children(extra)
             .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).size_3p5())
-            .tooltip(move |window, cx| Tooltip::new(if collapsed { "Show games & apps" } else { "Hide games & apps" }).build(window, cx))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.update_settings(false, cx, |s| s.games_collapsed = !s.games_collapsed);
+            .tooltip(move |window, cx| {
+                Tooltip::new(if collapsed { format!("Show {what}") } else { format!("Hide {what}") }).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.update_settings(false, cx, toggle);
             }))
             .into_any_element()
+    }
+
+    /// "GAMES & APPS", clickable to fold the list away (it gets long).
+    fn games_header(&self, count: usize, cx: &mut Context<Self>) -> AnyElement {
+        let collapsed = self.settings.games_collapsed;
+        self.fold_header("games-header", "GAMES & APPS", "games & apps", count, collapsed, |s| s.games_collapsed = !s.games_collapsed, None, cx)
+    }
+
+    /// "ALBUMS", foldable like the games, with the new-album button.
+    fn albums_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let collapsed = self.settings.albums_collapsed;
+        let new = button("new-album")
+            .icon(IconName::Plus)
+            .ghost()
+            .xsmall()
+            .tooltip("New album")
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.show_new_album = !this.show_new_album;
+                if this.show_new_album {
+                    // The new album shows up in the list, so unfold it.
+                    if this.settings.albums_collapsed {
+                        this.update_settings(false, cx, |s| s.albums_collapsed = false);
+                    }
+                    this.new_album.update(cx, |s, cx| s.focus(window, cx));
+                }
+                cx.notify();
+            }))
+            .into_any_element();
+        self.fold_header("albums-header", "ALBUMS", "albums", self.albums.len(), collapsed, |s| s.albums_collapsed = !s.albums_collapsed, Some(new), cx)
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1184,32 +1294,15 @@ impl RavenApp {
                         let shown = !self.settings.games_collapsed || self.page == Page::App(app.clone());
                         shown.then(|| self.nav_item(("nav-app", i), None, app.clone(), Some(n), Page::App(app), cx))
                     }))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(self.section_label("ALBUMS", cx))
-                            .child(
-                                button("new-album")
-                                    .icon(IconName::Plus)
-                                    .ghost()
-                                    .xsmall()
-                                    .tooltip("New album")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_new_album = !this.show_new_album;
-                                        if this.show_new_album {
-                                            this.new_album.update(cx, |s, cx| s.focus(window, cx));
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
+                    .child(self.albums_header(cx))
                     .when(self.show_new_album, |d| d.child(div().px_1().pb_1().child(Input::new(&self.new_album).small())))
-                    .children(self.albums.clone().into_iter().map(|a| {
+                    .children(self.albums.clone().into_iter().filter_map(|a| {
+                        // Folded away: only the album being looked at stays.
+                        let shown = !self.settings.albums_collapsed || self.page == Page::Album(a.id);
                         let n = self.clips.iter().filter(|c| c.albums.contains(&a.id)).count();
-                        self.nav_item(("nav-album", a.id as usize), Some(IconName::Folder.into()), a.name, Some(n), Page::Album(a.id), cx)
+                        shown.then(|| self.nav_item(("nav-album", a.id as usize), Some(IconName::Folder.into()), a.name, Some(n), Page::Album(a.id), cx))
                     }))
-                    .when(self.albums.is_empty() && !self.show_new_album, |d| {
+                    .when(self.albums.is_empty() && !self.show_new_album && !self.settings.albums_collapsed, |d| {
                         d.child(div().px_2().text_xs().text_color(theme.muted_foreground).child("No albums yet"))
                     })
                     .when(!tags.is_empty(), |d| d.child(self.section_label("TAGS", cx)))
@@ -1345,6 +1438,22 @@ impl RavenApp {
 
     fn render_library(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let clips = self.visible_clips(cx);
+        // Placeholders for clips still saving, on the pages they'll land on.
+        let searching = !self.search.read(cx).value().is_empty();
+        let saving: Vec<String> = self
+            .saving
+            .iter()
+            .rev() // newest first, like the clips
+            .filter(|(_, app)| {
+                !searching
+                    && match &self.page {
+                        Page::All => true,
+                        Page::App(a) => a == app,
+                        _ => false,
+                    }
+            })
+            .map(|(_, app)| app.clone())
+            .collect();
         let theme = cx.theme().clone();
         let total: u64 = clips.iter().map(|c| c.size).sum();
         let album_id = if let Page::Album(id) = self.page { Some(id) } else { None };
@@ -1431,7 +1540,7 @@ impl RavenApp {
             .size_full()
             .child(header)
             .when(!self.selected.is_empty(), |d| d.child(self.render_selection_bar(clips.len(), cx)))
-            .child(if clips.is_empty() {
+            .child(if clips.is_empty() && saving.is_empty() {
                 v_flex()
                     .flex_1()
                     .items_center()
@@ -1459,23 +1568,31 @@ impl RavenApp {
                 // (a Medal import) stay smooth.
                 let width = window.viewport_size().width - px(SIDEBAR_W) - px(GRID_PAD * 2.);
                 let cols = ((width + px(CARD_GAP)) / px(CARD_W + CARD_GAP)).floor().max(1.) as usize;
-                let rows = clips.len().div_ceil(cols);
+                // Clips still saving lead the grid as placeholder cards.
+                let rows = (saving.len() + clips.len()).div_ceil(cols);
                 self.grid = clips;
+                self.grid_saving = saving;
                 uniform_list(
                     "grid",
                     rows,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                         range
                             .map(|r| {
+                                let n = this.grid_saving.len();
                                 let start = r * cols;
-                                let end = (start + cols).min(this.grid.len());
-                                let row: Vec<Clip> = this.grid.get(start..end).map(<[Clip]>::to_vec).unwrap_or_default();
+                                let end = (start + cols).min(n + this.grid.len());
+                                let cards: Vec<AnyElement> = (start..end)
+                                    .filter_map(|i| match i.checked_sub(n) {
+                                        None => Some(this.render_saving_card(i, cx)),
+                                        Some(i) => this.grid.get(i).cloned().map(|c| this.render_card(c, cx)),
+                                    })
+                                    .collect();
                                 h_flex()
                                     .px(px(GRID_PAD))
                                     .pb(px(CARD_GAP))
                                     .gap(px(CARD_GAP))
                                     .items_start()
-                                    .children(row.into_iter().map(|c| this.render_card(c, cx)))
+                                    .children(cards)
                             })
                             .collect::<Vec<_>>()
                     }),

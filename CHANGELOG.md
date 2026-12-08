@@ -4,6 +4,12 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.10.4
+
+- **Albums fold away:** click "Albums" in the sidebar to hide the list, the same as Games & apps. The album you're looking at stays visible, and the + button still makes a new one.
+- **See clips while they save:** after you press the clip hotkey, a placeholder card shows at the top of your clips until the clip is ready, then the clip takes its place.
+- **Fixed:** "Show in Explorer" opened Documents instead of the clip's folder when the clip's path had a space in it (like most game names).
+
 ## 0.10.3
 
 - **Much faster trims:** trimming a clip now takes a few seconds instead of longer than the clip itself. Raven re-encodes only the moment before the first keyframe and copies the rest untouched. Clips it can't do that with (like ones imported from Medal) are re-encoded on the CPU, which is still several times faster than before.

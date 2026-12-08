@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -284,12 +284,26 @@ impl Capture {
             let events = self.events.clone();
             let settings = settings.clone();
             let tracks = tracks.clone();
+            // A placeholder card shows in the library until this clip is in.
+            static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+            let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+            let filed_as = library.lock().game_name(&app);
+            let _ = events.send(AppEvent::ClipSaving { key, app: filed_as });
             std::thread::spawn(move || {
+                // Clears the placeholder however this ends (a panic included).
+                struct Settle(Sender<AppEvent>, u64);
+                impl Drop for Settle {
+                    fn drop(&mut self) {
+                        let _ = self.0.send(AppEvent::ClipSettled(self.1));
+                    }
+                }
+                let settle = Settle(events.clone(), key);
                 // Let the current segment pick up the moment the key was pressed.
                 std::thread::sleep(Duration::from_millis(600) + delay);
                 match build_clip(&dir, &settings, &tracks, &app, &monitor, &library, pressed, delay) {
                     Ok(id) => {
                         let _ = events.send(AppEvent::ClipSaved(id));
+                        drop(settle);
                         if settings.auto_cleanup {
                             let removed = library.lock().cleanup(settings.max_library_gb);
                             if removed > 0 {
@@ -299,6 +313,7 @@ impl Capture {
                     }
                     Err(e) => {
                         let _ = events.send(AppEvent::ClipFailed(e.to_string()));
+                        drop(settle);
                     }
                 }
             });

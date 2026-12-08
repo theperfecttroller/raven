@@ -130,6 +130,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// The sidebar's "Games & apps" list is folded away.
     pub games_collapsed: bool,
+    /// The sidebar's "Albums" list is folded away.
+    pub albums_collapsed: bool,
     /// Settings → Advanced is unfolded.
     pub advanced_open: bool,
     /// The newest version whose changes were shown (empty before the first
@@ -169,6 +171,7 @@ impl Default for Settings {
             upload_key: String::new(),
             auto_update: true,
             games_collapsed: false,
+            albums_collapsed: false,
             advanced_open: false,
             last_seen_version: String::new(),
         }

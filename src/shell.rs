@@ -52,9 +52,24 @@ pub fn hide(path: &Path) {
 }
 
 pub fn reveal_in_explorer(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    if !path.exists() {
+        // Moved or deleted: open the folder it was in, if that's still there.
+        if let Some(dir) = path.parent().filter(|d| d.is_dir()) {
+            open_folder(dir);
+        }
+        return;
+    }
+    // Explorer only understands `/select,"C:\a b\c.mp4"`. Passed as a normal
+    // argument, a path with a space is quoted whole ("/select,C:\a b\c.mp4"),
+    // which Explorer ignores and opens Documents instead.
     let _ = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.display()))
+        .raw_arg(select_arg(path))
         .spawn();
+}
+
+fn select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
 }
 
 pub fn open_folder(path: &Path) {
@@ -661,6 +676,12 @@ pub fn uninstall(clips_dir: &Path, clip_files: Option<&[std::path::PathBuf]>) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selects_paths_with_spaces() {
+        let arg = super::select_arg(std::path::Path::new(r"D:\Clips\Rocket League\clip 1.mp4"));
+        assert_eq!(arg, r#"/select,"D:\Clips\Rocket League\clip 1.mp4""#);
+    }
+
     /// Works with or without an output device (CI has none); prints what it found.
     #[test]
     fn reports_sound_output() {
