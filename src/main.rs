@@ -114,6 +114,7 @@ fn main() {
             paths::log(format!("custom clip sound {}: {e}; using the built-in one", sound.display()));
         }
     }
+    shell::set_clip_sound_volume(settings.clip_sound_volume);
     let _ = std::fs::create_dir_all(&settings.clips_dir);
     library.lock().prune_missing(&settings.clips_dir);
     if settings.start_with_windows {

@@ -4,6 +4,11 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.10.1
+
+- **Louder clip sound:** the built-in sound is louder and a little longer, so it's easier to hear with your volume turned down.
+- **Clip sound volume:** Settings → App → "Clip sound volume" goes up to 300%, for when Windows is set low. Letting go of the slider plays the sound so you can check it.
+
 ## 0.10.0
 
 - **Every app on its own track:** clips now keep each app's sound apart. Discord and Spotify get their own tracks, and the rest (your game, browser and so on) sit inside System, so you can turn the music down or mute a friend without touching the game.

@@ -234,17 +234,41 @@ pub fn on_show_request(f: impl Fn() + Send + 'static) {
 /// The default clip sound, built into the exe (16-bit PCM WAV).
 static DEFAULT_CLIP_SOUND: &[u8] = include_bytes!("../assets/clip-sound.wav");
 
-/// The user's own clip sound as WAV bytes, if they picked one.
-static CUSTOM_CLIP_SOUND: parking_lot::Mutex<Option<&'static [u8]>> = parking_lot::Mutex::new(None);
+/// The clip sound: the user's own (as WAV bytes) or the built-in one, at the
+/// chosen volume.
+struct ClipSound {
+    custom: Option<Vec<u8>>,
+    /// Percent; 100 plays the sound as it is.
+    volume: u32,
+    /// What's played: the sound with the volume applied.
+    ready: Vec<u8>,
+}
+
+impl ClipSound {
+    fn rebuild(&mut self) {
+        let source = self.custom.as_deref().unwrap_or(DEFAULT_CLIP_SOUND);
+        // Stop anything still playing from the old buffer before letting it
+        // go (PlaySound reads it while it plays).
+        unsafe {
+            let _ = windows::Win32::Media::Audio::PlaySoundW(PCWSTR::null(), None, windows::Win32::Media::Audio::SND_FLAGS(0));
+        }
+        self.ready = with_volume(source, self.volume);
+    }
+}
+
+static CLIP_SOUND: parking_lot::Mutex<ClipSound> =
+    parking_lot::Mutex::new(ClipSound { custom: None, volume: 100, ready: Vec::new() });
 
 /// Longest custom sound kept, in seconds (someone will pick a whole song).
 const MAX_CLIP_SOUND_SECS: u32 = 10;
+
+/// Loudest clip sound volume, in percent.
+pub const MAX_CLIP_SOUND_VOLUME: u32 = 300;
 
 /// Use `source` (any audio file ffmpeg can read) as the clip sound, or the
 /// built-in one for `None`. The file is converted to WAV once and cached in
 /// Raven's data folder; `reconvert` forces that (a newly picked file).
 pub fn set_clip_sound(source: Option<&Path>, reconvert: bool) -> Result<()> {
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_FLAGS};
     let bytes = match source {
         None => None,
         Some(src) => {
@@ -267,23 +291,84 @@ pub fn set_clip_sound(source: Option<&Path>, reconvert: bool) -> Result<()> {
             Some(std::fs::read(&cached)?)
         }
     };
-    // Stop anything still playing from the old buffer before letting it go.
-    unsafe {
-        let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
-    }
-    // Leaked on purpose: async playback may still read it, and it only changes
-    // when the user picks another sound.
-    *CUSTOM_CLIP_SOUND.lock() = bytes.map(|b| &*Box::leak(b.into_boxed_slice()));
+    let mut sound = CLIP_SOUND.lock();
+    sound.custom = bytes;
+    sound.rebuild();
     Ok(())
+}
+
+/// Play the clip sound at `percent` of its own loudness (up to
+/// [`MAX_CLIP_SOUND_VOLUME`]), so it can be heard even with Windows turned down.
+pub fn set_clip_sound_volume(percent: u32) {
+    let mut sound = CLIP_SOUND.lock();
+    let percent = percent.min(MAX_CLIP_SOUND_VOLUME);
+    if sound.volume != percent || sound.ready.is_empty() {
+        sound.volume = percent;
+        sound.rebuild();
+    }
+}
+
+/// `wav` (16-bit PCM) with its samples scaled to `percent`. Above 100% the
+/// peaks are rounded off rather than clipped hard. Anything that isn't
+/// 16-bit PCM comes back unchanged.
+fn with_volume(wav: &[u8], percent: u32) -> Vec<u8> {
+    let mut out = wav.to_vec();
+    if percent == 100 {
+        return out;
+    }
+    let Some(data) = pcm16_data(wav) else { return out };
+    let gain = percent as f32 / 100.0;
+    // Below the knee the gain is exact; above it, peaks bend smoothly
+    // towards full scale.
+    const KNEE: f32 = 0.7;
+    for s in out[data].chunks_exact_mut(2) {
+        let x = i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0 * gain;
+        let a = x.abs();
+        let y = if a <= KNEE { a } else { KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh() };
+        let v = (y.copysign(x) * 32767.0).round() as i16;
+        s.copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Byte range of the samples in a 16-bit PCM WAV, or `None` for any other kind.
+fn pcm16_data(wav: &[u8]) -> Option<std::ops::Range<usize>> {
+    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut at = 12;
+    let mut pcm16 = false;
+    while at + 8 <= wav.len() {
+        let id = &wav[at..at + 4];
+        let len = u32::from_le_bytes(wav[at + 4..at + 8].try_into().ok()?) as usize;
+        let body = at + 8;
+        let end = body.checked_add(len)?.min(wav.len());
+        if id == b"fmt " && end - body >= 16 {
+            let format = u16::from_le_bytes([wav[body], wav[body + 1]]);
+            let bits = u16::from_le_bytes([wav[body + 14], wav[body + 15]]);
+            pcm16 = format == 1 && bits == 16;
+        } else if id == b"data" {
+            return pcm16.then_some(body..body + (end - body) / 2 * 2);
+        }
+        at = body + len + (len & 1);
+    }
+    None
 }
 
 /// Play the clip sound without waiting for it to finish.
 pub fn play_clip_sound() {
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-    let sound = CUSTOM_CLIP_SOUND.lock().unwrap_or(DEFAULT_CLIP_SOUND);
-    // With SND_MEMORY the "name" is a pointer to the WAV bytes; they live for
-    // the rest of the program, so they outlive the async playback.
-    let played = unsafe { PlaySoundW(PCWSTR(sound.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
+    let (played, volume) = {
+        let mut sound = CLIP_SOUND.lock();
+        if sound.ready.is_empty() {
+            sound.rebuild();
+        }
+        // With SND_MEMORY the "name" is a pointer to the WAV bytes. They stay
+        // put until the sound is changed, which stops playback first.
+        let played =
+            unsafe { PlaySoundW(PCWSTR(sound.ready.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
+        (played, sound.volume)
+    };
     let failed = (!played.as_bool()).then(windows::core::Error::from_win32);
     // Where the sound went and how loud, in the log, so "I can't hear it"
     // can be answered from there. Off the calling thread: it asks Windows'
@@ -293,7 +378,7 @@ pub fn play_clip_sound() {
             Some(e) => format!("clip sound: Windows couldn't play it ({e})"),
             None => "clip sound: played".to_string(),
         };
-        line.push_str(&format!("; {}", sound_output_report()));
+        line.push_str(&format!(" at {volume}%; {}", sound_output_report()));
         // Only when something changed, not on every clip.
         static LAST: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
         let mut last = LAST.lock();
@@ -474,5 +559,36 @@ mod tests {
         super::forget_gpu_preference(exe);
         assert_eq!(super::gpu_preferences(exe), None);
         assert!(super::prefer_power_saving_gpu(std::path::Path::new("ffmpeg.exe")).is_err());
+    }
+
+    fn samples(wav: &[u8]) -> Vec<i16> {
+        let data = super::pcm16_data(wav).expect("16-bit PCM");
+        wav[data].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()
+    }
+
+    #[test]
+    fn clip_sound_volume() {
+        use super::{DEFAULT_CLIP_SOUND, with_volume};
+        let original = samples(DEFAULT_CLIP_SOUND);
+        assert!(!original.is_empty());
+        let peak = |s: &[i16]| s.iter().map(|v| (*v as i32).abs()).max().unwrap();
+
+        assert_eq!(with_volume(DEFAULT_CLIP_SOUND, 100), DEFAULT_CLIP_SOUND);
+        assert!(samples(&with_volume(DEFAULT_CLIP_SOUND, 0)).iter().all(|v| *v == 0));
+        let half = with_volume(DEFAULT_CLIP_SOUND, 50);
+        assert_eq!(half.len(), DEFAULT_CLIP_SOUND.len());
+        assert_eq!(&half[..44], &DEFAULT_CLIP_SOUND[..44], "header untouched");
+        for (h, o) in samples(&half).iter().zip(&original) {
+            assert!((*h as i32 - *o as i32 / 2).abs() <= 1, "{h} vs {o}");
+        }
+        // Louder, but rounded off below full scale instead of clipping.
+        let loud = samples(&with_volume(DEFAULT_CLIP_SOUND, 300));
+        assert!(peak(&loud) > peak(&original));
+        assert!(peak(&loud) < 32767);
+        let energy = |s: &[i16]| s.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+        assert!(energy(&loud) > 2.0 * energy(&original));
+
+        // Not a WAV it understands: played as it is.
+        assert_eq!(with_volume(b"not a wav", 200), b"not a wav");
     }
 }

@@ -118,6 +118,8 @@ pub struct Settings {
     pub sound_on_clip: bool,
     /// The user's own clip sound (any audio file); `None` = built-in.
     pub clip_sound: Option<PathBuf>,
+    /// Clip sound loudness in percent (up to 300, for PCs turned down low).
+    pub clip_sound_volume: u32,
     /// Raven clip host to upload to (see upload-worker/), e.g.
     /// https://raven-clips.example.workers.dev. Empty = uploads are off.
     pub upload_server: String,
@@ -162,6 +164,7 @@ impl Default for Settings {
             close_to_tray: true,
             sound_on_clip: true,
             clip_sound: None,
+            clip_sound_volume: 100,
             upload_server: String::new(),
             upload_key: String::new(),
             auto_update: true,

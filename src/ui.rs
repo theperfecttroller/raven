@@ -11,6 +11,7 @@ use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
@@ -93,6 +94,8 @@ pub struct RavenApp {
     max_gb_input: Entity<InputState>,
     upload_server_input: Entity<InputState>,
     upload_key_input: Entity<InputState>,
+    /// Settings → clip sound volume, in percent.
+    clip_volume: Entity<SliderState>,
     capturing_for: Option<String>,
     mic_select: Entity<SelectState<Vec<String>>>,
     /// "Add app" for apps on their own track: apps playing sound right now.
@@ -361,6 +364,26 @@ impl RavenApp {
         })
         .detach();
 
+        let clip_volume = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(shell::MAX_CLIP_SOUND_VOLUME as f32)
+                .step(10.0)
+                .default_value(settings.clip_sound_volume.min(shell::MAX_CLIP_SOUND_VOLUME) as f32)
+        });
+        cx.subscribe_in(&clip_volume, window, |this, _, ev: &SliderEvent, _, cx| {
+            // The label follows while dragging; letting go plays the sound at
+            // the new volume so it can be judged by ear.
+            if let SliderEvent::Release(v) = ev {
+                let pct = v.start().round().max(0.0) as u32;
+                this.update_settings(false, cx, |s| s.clip_sound_volume = pct);
+                shell::set_clip_sound_volume(pct);
+                shell::play_clip_sound();
+            }
+            cx.notify();
+        })
+        .detach();
+
         // Close button hides to tray instead of quitting.
         window.on_window_should_close(cx, {
             let this = cx.entity().downgrade();
@@ -447,6 +470,7 @@ impl RavenApp {
             max_gb_input,
             upload_server_input,
             upload_key_input,
+            clip_volume,
             capturing_for: None,
             mic_select,
             app_select,
@@ -2204,6 +2228,22 @@ impl RavenApp {
                                         },
                                     )))
                                 }),
+                            cx,
+                        ))
+                        .child(self.setting_row(
+                            "Clip sound volume",
+                            Some("Above 100% makes it louder than the sound itself, for when Windows is turned down."),
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(div().w(px(180.)).child(Slider::new(&self.clip_volume)))
+                                .child(
+                                    div()
+                                        .w(px(44.))
+                                        .text_sm()
+                                        .text_right()
+                                        .child(format!("{:.0}%", self.clip_volume.read(cx).value().start())),
+                                ),
                             cx,
                         ))
                     })

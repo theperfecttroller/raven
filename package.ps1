@@ -5,10 +5,14 @@
 #   .\package.ps1 -Publish    ...then create GitHub release v<version> with the zip,
 #                             and put it on the clip host (R2 releases/) so
 #                             Raven's updater offers it to everyone with a key
+#   .\package.ps1 -Publish -Beta
+#                             ...as a GitHub pre-release instead, left off the
+#                             clip host: the updater offers it to no one, and
+#                             testers download the zip from the release page
 #
 # The version comes from Cargo.toml: bump it there before each new release.
 # ffmpeg.exe is taken from bin\ (not in git; see README).
-param([switch]$Publish, [string]$Notes = '')
+param([switch]$Publish, [switch]$Beta, [string]$Notes = '')
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
@@ -148,6 +152,16 @@ if ($running) {
 
 if ($Publish) {
     if (-not $Notes) { $Notes = "Raven $version. Download $name.zip, unzip it and run raven.exe (see README.txt inside)." }
+
+    if ($Beta) {
+        # GitHub's "latest release" (what the updater asks for) skips
+        # pre-releases, and the clip host isn't touched.
+        Write-Host "Creating GitHub pre-release $tag..."
+        gh release create $tag $zip --title "Raven $version (beta)" --notes $Notes --prerelease
+        if ($LASTEXITCODE -ne 0) { throw 'Creating the GitHub pre-release failed.' }
+        Write-Host "Raven $version is up as a beta. Raven doesn't offer it as an update; download it from the release page."
+        return
+    }
 
     # The zip goes up first; latest.json (what Raven's updater reads) only
     # changes once the GitHub release exists, so a failure leaves nothing half done.
