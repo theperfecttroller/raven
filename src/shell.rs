@@ -141,6 +141,20 @@ fn gpu_preferences(exe: &Path) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// The GPU Windows runs `exe` on: 0 = Windows decides, 1 = power saving,
+/// 2 = high performance.
+pub fn gpu_preference(exe: &Path) -> u32 {
+    gpu_preferences(exe).map_or(0, |s| parse_gpu_preference(&s))
+}
+
+fn parse_gpu_preference(s: &str) -> u32 {
+    s.split(';')
+        .filter_map(|p| p.trim().split_once('='))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("GpuPreference"))
+        .and_then(|(_, v)| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// `current` with its GpuPreference set to power saving, keeping any other entries.
 fn with_power_saving(current: &str) -> String {
     let mut out: String = current
@@ -688,6 +702,15 @@ mod tests {
         let report = super::sound_output_report();
         println!("{report}");
         assert!(report.starts_with("output ") || report.starts_with("no default output device"));
+    }
+
+    #[test]
+    fn reads_gpu_preference() {
+        use super::parse_gpu_preference as p;
+        assert_eq!(p(""), 0);
+        assert_eq!(p("GpuPreference=1;"), 1);
+        assert_eq!(p("SwapEffectUpgradeEnable=1;GpuPreference=2;"), 2);
+        assert_eq!(p("SwapEffectUpgradeEnable=1;"), 0);
     }
 
     #[test]

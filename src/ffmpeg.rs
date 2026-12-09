@@ -61,6 +61,80 @@ pub fn adopt(child: &Child) {
     }
 }
 
+/// Put a recording ffmpeg ahead of other programs for the GPU and CPU, so a
+/// game using the whole GPU can't starve the screen grab and encoder (the
+/// clip then shows the same picture for a second at a time while the game
+/// itself runs smoothly). The CPU part is immediate; the GPU part can only
+/// be set once ffmpeg has opened the GPU, so a thread keeps trying for a
+/// few seconds and logs the outcome under `tag`.
+pub fn boost_priority(child: &Child, tag: &str) {
+    use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, SetPriorityClass};
+    let cpu = unsafe { SetPriorityClass(HANDLE(child.as_raw_handle()), ABOVE_NORMAL_PRIORITY_CLASS) }.is_ok();
+    let pid = child.id();
+    let tag = tag.to_string();
+    std::thread::spawn(move || {
+        let gpu = raise_gpu_priority(pid);
+        paths::log(format!("[{tag}] {gpu}, CPU priority {}", if cpu { "above normal" } else { "normal" }));
+    });
+}
+
+/// D3DKMT_SCHEDULINGPRIORITYCLASS values, best first. High works without
+/// admin rights (realtime doesn't, and could slow the game itself).
+const GPU_PRIORITIES: [(i32, &str); 2] = [(4, "high"), (3, "above normal")];
+
+fn raise_gpu_priority(pid: u32) -> String {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION};
+    use windows::core::{s, w};
+    type SetGpuPriority = unsafe extern "system" fn(HANDLE, i32) -> i32;
+    // Until the process has opened the GPU, Windows says STATUS_INVALID_PARAMETER.
+    const NOT_ON_GPU_YET: i32 = 0xC000000Du32 as i32;
+
+    let Some(set) = (unsafe {
+        LoadLibraryW(w!("gdi32.dll"))
+            .ok()
+            .and_then(|gdi| GetProcAddress(gdi, s!("D3DKMTSetProcessSchedulingPriorityClass")))
+            .map(|f| std::mem::transmute::<_, SetGpuPriority>(f))
+    }) else {
+        return "GPU priority unavailable".into();
+    };
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return "GPU priority: couldn't open ffmpeg".into();
+    };
+    // Try for up to 10 s; capture normally starts within a second.
+    let mut result = "GPU priority: ffmpeg never used the GPU".to_string();
+    for _ in 0..40 {
+        let mut refused = None;
+        let mut waiting = false;
+        for (level, name) in GPU_PRIORITIES {
+            match unsafe { set(process, level) } {
+                ok if ok >= 0 => {
+                    refused = None;
+                    result = format!("GPU priority {name}");
+                    break;
+                }
+                NOT_ON_GPU_YET => {
+                    waiting = true;
+                    break;
+                }
+                status => refused = Some(status), // try the next level down
+            }
+        }
+        if let Some(status) = refused {
+            result = format!("GPU priority refused ({status:#010x})");
+        }
+        if !waiting {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    result
+}
+
 pub fn available() -> bool {
     command(&paths::ffmpeg())
         .arg("-version")
@@ -187,7 +261,7 @@ pub fn capture_video_args(settings: &Settings, encoder: Encoder, monitor: &Monit
             monitor.hmonitor
         ),
     };
-    let adapter = monitor.adapter;
+    let adapter = crate::monitors::adapter_for_ffmpeg(monitor, crate::shell::gpu_preference(&paths::ffmpeg()));
     let monitor_height = monitor.height();
     // At native resolution the GPU encoders take ddagrab's D3D11 textures
     // directly (colour conversion happens on the GPU), which costs ~5% of a
@@ -742,6 +816,26 @@ fn quick_trim(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without admin rights too, on an ffmpeg that opens the GPU the way a
+    /// recording does. A PC without a GPU (CI) has nothing to raise.
+    #[test]
+    fn boosts_a_recording() {
+        let mut child = command(&paths::ffmpeg())
+            .args(["-v", "error", "-init_hw_device", "d3d11va=dx:0", "-re", "-f", "lavfi"])
+            .args(["-i", "testsrc=size=320x240:rate=30:duration=4", "-f", "null", "-"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        boost_priority(&child, "test");
+        let class = unsafe { windows::Win32::System::Threading::GetPriorityClass(HANDLE(child.as_raw_handle())) };
+        let gpu = raise_gpu_priority(child.id());
+        println!("{gpu}");
+        let _ = child.kill();
+        assert_eq!(class, windows::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS.0);
+        assert!(gpu == "GPU priority high" || gpu.contains("never used the GPU"), "{gpu}");
+    }
 
     #[test]
     fn reads_framecrc() {

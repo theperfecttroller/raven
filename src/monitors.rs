@@ -7,8 +7,13 @@ use windows::core::Interface;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Monitor {
-    /// DXGI adapter index (for `-init_hw_device d3d11va=x:N`).
+    /// DXGI adapter index as Raven sees it. ffmpeg may see another order:
+    /// use `adapter_for_ffmpeg` for `-init_hw_device d3d11va=x:N`.
     pub adapter: u32,
+    /// That adapter's LUID, which is the same in every process.
+    pub adapter_luid: i64,
+    /// PCI vendor of that adapter (0x10DE NVIDIA, 0x8086 Intel, 0x1002 AMD).
+    pub adapter_vendor: u32,
     /// Output index on that adapter (ddagrab `output_idx`).
     pub output: u32,
     /// `\\.\DISPLAYn`
@@ -102,6 +107,7 @@ pub fn enumerate() -> Vec<Monitor> {
         };
         let mut a = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(a) {
+            let (adapter_luid, adapter_vendor) = adapter.GetDesc1().map(|d| (luid(d.AdapterLuid), d.VendorId)).unwrap_or((0, 0));
             let mut o = 0u32;
             while let Ok(output) = adapter.EnumOutputs(o) {
                 if let Ok(desc) = output.GetDesc() {
@@ -117,6 +123,8 @@ pub fn enumerate() -> Vec<Monitor> {
                         let r = desc.DesktopCoordinates;
                         out.push(Monitor {
                             adapter: a,
+                            adapter_luid,
+                            adapter_vendor,
                             output: o,
                             device_name,
                             friendly_name: friendly,
@@ -135,4 +143,50 @@ pub fn enumerate() -> Vec<Monitor> {
     // Sort left-to-right so the UI matches the physical layout.
     out.sort_by_key(|m| (m.rect.left, m.rect.top));
     out
+}
+
+fn luid(l: windows::Win32::Foundation::LUID) -> i64 {
+    ((l.HighPart as i64) << 32) | l.LowPart as i64
+}
+
+/// The index ffmpeg must be given for `monitor`'s GPU. A GPU choice for
+/// ffmpeg.exe in Windows' graphics settings (which Raven makes on two-GPU
+/// laptops) reorders the GPUs ffmpeg sees, preferred one first. Passing
+/// Raven's own index then points the other screen at the wrong GPU, and it
+/// records nothing.
+pub fn adapter_for_ffmpeg(monitor: &Monitor, ffmpeg_preference: u32) -> u32 {
+    let preference = match ffmpeg_preference {
+        1 => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+        2 => DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        _ => return monitor.adapter,
+    };
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory6>() else {
+            return monitor.adapter;
+        };
+        let mut i = 0u32;
+        while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, preference) {
+            if adapter.GetDesc1().is_ok_and(|d| luid(d.AdapterLuid) == monitor.adapter_luid) {
+                return i;
+            }
+            i += 1;
+        }
+    }
+    monitor.adapter
+}
+
+#[cfg(test)]
+mod tests {
+    /// With no GPU choice, ffmpeg sees Raven's order; with one, every
+    /// screen's GPU is still found (on one GPU the order can't differ).
+    #[test]
+    fn finds_each_screens_gpu_for_ffmpeg() {
+        for m in super::enumerate() {
+            assert_eq!(super::adapter_for_ffmpeg(&m, 0), m.adapter);
+            for pref in [1, 2] {
+                let i = super::adapter_for_ffmpeg(&m, pref);
+                println!("{} on adapter {} (luid {:#x}); with GPU preference {pref}: {i}", m.device_name, m.adapter, m.adapter_luid);
+            }
+        }
+    }
 }

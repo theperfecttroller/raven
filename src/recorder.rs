@@ -55,6 +55,44 @@ fn power_saving_set_at() -> Option<Instant> {
     }
     state.flatten()
 }
+/// ffmpeg's knock-on errors after the real one, which say nothing about the cause.
+fn is_generic_error(line: &str) -> bool {
+    const GENERIC: [&str; 6] = [
+        "Nothing was written into output file",
+        "Terminating thread with error",
+        "Task finished with error",
+        "Error sending frames to consumers",
+        "Could not open encoder before EOF",
+        "Error requesting a frame from the filtergraph",
+    ];
+    GENERIC.iter().any(|g| line.contains(g))
+}
+
+/// NVENC only takes frames from an NVIDIA GPU, and the screen's frames come
+/// from the GPU it's wired to. On a two-GPU laptop the built-in screen is on
+/// the Intel or AMD one, so that screen records with Media Foundation (which
+/// uses whichever GPU the frames are on) instead of recording nothing.
+fn encoder_for_screen(encoder: Encoder, monitor: &Monitor) -> Encoder {
+    const NVIDIA: u32 = 0x10DE;
+    if encoder == Encoder::Nvenc && monitor.adapter_vendor != 0 && monitor.adapter_vendor != NVIDIA {
+        paths::log(format!(
+            "[{}] screen is on a non-NVIDIA GPU ({:#06x}); recording it with Media Foundation instead of NVENC",
+            monitor.device_name.trim_start_matches(r"\\.\"),
+            monitor.adapter_vendor
+        ));
+        return Encoder::MediaFoundation;
+    }
+    encoder
+}
+
+/// Keep the error to show for a screen: the first line that names a cause,
+/// not the generic ones ffmpeg ends with.
+fn note_error(err: &mut String, line: String) {
+    if err.is_empty() || (is_generic_error(err) && !is_generic_error(&line)) {
+        *err = line;
+    }
+}
+
 /// A second press on the same screen within this is ignored.
 const CLIP_COOLDOWN: Duration = Duration::from_secs(1);
 
@@ -451,6 +489,7 @@ fn spawn_recorder_thread(
         .name(format!("raven-rec-{}", monitor.output))
         .spawn(move || {
             let mut failures = 0u32;
+            let encoder = encoder_for_screen(encoder, &monitor);
             // RAVEN_GRAPHICS_CAPTURE=1 forces Graphics Capture, for testing it
             // on PCs where Desktop Duplication works.
             let forced = std::env::var_os("RAVEN_GRAPHICS_CAPTURE").is_some_and(|v| v == "1");
@@ -517,6 +556,7 @@ fn spawn_recorder_thread(
                     }
                 };
                 ffmpeg::adopt(&child);
+                ffmpeg::boost_priority(&child, &tag);
                 let last_err = Arc::new(Mutex::new(String::new()));
                 let duplication_refused = Arc::new(AtomicBool::new(false));
                 let mut stderr_done = if let Some(stderr) = child.stderr.take() {
@@ -530,7 +570,9 @@ fn spawn_recorder_thread(
                                     refused.store(true, Ordering::SeqCst);
                                 }
                                 paths::log(format!("[ffmpeg {}] {line}", tag2));
-                                *last_err.lock() = line;
+                                // Keep the first line that says what went wrong:
+                                // ffmpeg ends with generic ones ("Nothing was written…").
+                                note_error(&mut last_err.lock(), line);
                             }
                         }
                     }))
@@ -602,4 +644,45 @@ fn spawn_recorder_thread(
             }
         })
         .expect("spawn recorder thread");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nvenc_only_on_nvidia_screens() {
+        use super::{Encoder, encoder_for_screen};
+        let screen = |vendor| crate::monitors::Monitor {
+            adapter: 0,
+            adapter_luid: 1,
+            adapter_vendor: vendor,
+            output: 0,
+            device_name: r"\\.\DISPLAY1".into(),
+            friendly_name: "Display 1".into(),
+            rect: Default::default(),
+            primary: true,
+            hmonitor: 0,
+        };
+        assert_eq!(encoder_for_screen(Encoder::Nvenc, &screen(0x10DE)), Encoder::Nvenc);
+        assert_eq!(encoder_for_screen(Encoder::Nvenc, &screen(0x8086)), Encoder::MediaFoundation);
+        assert_eq!(encoder_for_screen(Encoder::Nvenc, &screen(0x1002)), Encoder::MediaFoundation);
+        assert_eq!(encoder_for_screen(Encoder::X264, &screen(0x8086)), Encoder::X264);
+    }
+
+    /// From a real log: the screen shows the cause, not the last line.
+    #[test]
+    fn picks_the_real_error() {
+        let lines = [
+            "[Parsed_ddagrab_0 @ 0000024a175bb1c0] Desktop duplication access denied",
+            "[Parsed_ddagrab_0 @ 0000024a175bb1c0] Failed to configure output pad on Parsed_ddagrab_0",
+            "[fc#0 @ 0000024a5ba31800] Task finished with error: Operation not permitted",
+            "[vost#0:0/h264_mf @ 0000024a175dcb00] [enc:h264_mf @ 0000024a151f80c0] Could not open encoder before EOF",
+            "[out#0/segment @ 0000024a5ba11480] Nothing was written into output file, because at least one of its streams received no packets.",
+        ];
+        let mut err = String::new();
+        for line in lines {
+            super::note_error(&mut err, line.to_string());
+        }
+        assert!(err.ends_with("Desktop duplication access denied"), "{err}");
+        assert!(super::is_generic_error(lines[4]));
+    }
 }

@@ -4,6 +4,12 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.10.5
+
+- **Smoother clips in heavy games:** when a game kept the graphics card fully busy, a clip could stutter down to about one picture a second even though the game ran smoothly. Raven's recording now gets to use the graphics card ahead of other programs, so it keeps up.
+- **Fixed: laptops with two graphics chips** (one for the built-in screen, an NVIDIA one for the external screen) could record nothing on one or both screens ("no packets"). Each screen now records on the graphics chip it's wired to, and a screen that NVENC can't encode uses Media Foundation instead.
+- When a screen can't record, Settings shows the actual reason instead of ffmpeg's generic "Nothing was written into output file".
+
 ## 0.10.4
 
 - **Albums fold away:** click "Albums" in the sidebar to hide the list, the same as Games & apps. The album you're looking at stays visible, and the + button still makes a new one.
