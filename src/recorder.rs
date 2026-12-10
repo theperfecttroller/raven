@@ -17,7 +17,7 @@ use crate::events::AppEvent;
 use crate::ffmpeg::{self, Encoder};
 use crate::foreground;
 use crate::library::Library;
-use crate::monitors::Monitor;
+use crate::monitors::{self, CaptureGpu, Monitor};
 use crate::paths;
 use crate::app_audio;
 use crate::shell;
@@ -68,21 +68,17 @@ fn is_generic_error(line: &str) -> bool {
     GENERIC.iter().any(|g| line.contains(g))
 }
 
-/// NVENC only takes frames from an NVIDIA GPU, and the screen's frames come
-/// from the GPU it's wired to. On a two-GPU laptop the built-in screen is on
-/// the Intel or AMD one, so that screen records with Media Foundation (which
-/// uses whichever GPU the frames are on) instead of recording nothing.
-fn encoder_for_screen(encoder: Encoder, monitor: &Monitor) -> Encoder {
+/// GPU encoders need the frames to be on their own GPU, and the frames are on
+/// the GPU the screen is found at. On a two-GPU laptop that takes one encoder
+/// per screen: NVENC only takes frames from the NVIDIA GPU, and Media
+/// Foundation uses the encoder of the GPU ffmpeg runs on (the first one).
+fn encoder_for_gpu(encoder: Encoder, gpu: CaptureGpu) -> Encoder {
     const NVIDIA: u32 = 0x10DE;
-    if encoder == Encoder::Nvenc && monitor.adapter_vendor != 0 && monitor.adapter_vendor != NVIDIA {
-        paths::log(format!(
-            "[{}] screen is on a non-NVIDIA GPU ({:#06x}); recording it with Media Foundation instead of NVENC",
-            monitor.device_name.trim_start_matches(r"\\.\"),
-            monitor.adapter_vendor
-        ));
-        return Encoder::MediaFoundation;
+    match encoder {
+        Encoder::Nvenc if gpu.vendor != 0 && gpu.vendor != NVIDIA => Encoder::MediaFoundation,
+        Encoder::MediaFoundation if gpu.vendor == NVIDIA && gpu.adapter != 0 => Encoder::Nvenc,
+        e => e,
     }
-    encoder
 }
 
 /// Keep the error to show for a screen: the first line that names a cause,
@@ -489,7 +485,8 @@ fn spawn_recorder_thread(
         .name(format!("raven-rec-{}", monitor.output))
         .spawn(move || {
             let mut failures = 0u32;
-            let encoder = encoder_for_screen(encoder, &monitor);
+            // Set once the GPU encoder has refused this screen's frames.
+            let mut on_cpu = false;
             // RAVEN_GRAPHICS_CAPTURE=1 forces Graphics Capture, for testing it
             // on PCs where Desktop Duplication works.
             let forced = std::env::var_os("RAVEN_GRAPHICS_CAPTURE").is_some_and(|v| v == "1");
@@ -520,7 +517,14 @@ fn spawn_recorder_thread(
                 for (feed, src) in &feeds {
                     cmd.args(feed.input_args(src));
                 }
-                cmd.args(ffmpeg::capture_video_args(&settings, encoder, &monitor, capture));
+                // Worked out on every start: the GPU choice for ffmpeg can change.
+                let gpu = monitors::gpu_for_ffmpeg(&monitor, shell::gpu_preference(&paths::ffmpeg()));
+                let used = if on_cpu { Encoder::X264 } else { encoder_for_gpu(encoder, gpu) };
+                paths::log(format!(
+                    "[{tag}] on GPU {} (vendor {:#06x}) output {}, encoding with {}",
+                    gpu.adapter, gpu.vendor, gpu.output, used.label()
+                ));
+                cmd.args(ffmpeg::capture_video_args(&settings, used, &monitor, gpu, capture));
                 cmd.args(["-map", "[v]"]);
                 for (i, (_, src)) in feeds.iter().enumerate() {
                     cmd.args(["-map", &format!("{i}:a")]);
@@ -559,15 +563,25 @@ fn spawn_recorder_thread(
                 ffmpeg::boost_priority(&child, &tag);
                 let last_err = Arc::new(Mutex::new(String::new()));
                 let duplication_refused = Arc::new(AtomicBool::new(false));
+                let no_such_output = Arc::new(AtomicBool::new(false));
+                let encoder_refused = Arc::new(AtomicBool::new(false));
                 let mut stderr_done = if let Some(stderr) = child.stderr.take() {
                     let last_err = last_err.clone();
                     let refused = duplication_refused.clone();
+                    let no_output = no_such_output.clone();
+                    let no_encoder = encoder_refused.clone();
                     let tag2 = tag.clone();
                     Some(std::thread::spawn(move || {
                         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                             if !line.trim().is_empty() {
                                 if line.contains(ffmpeg::DUPLICATION_UNSUPPORTED) {
                                     refused.store(true, Ordering::SeqCst);
+                                }
+                                if line.contains(ffmpeg::NO_SUCH_OUTPUT) {
+                                    no_output.store(true, Ordering::SeqCst);
+                                }
+                                if ffmpeg::ENCODER_REFUSED.iter().any(|m| line.contains(m)) {
+                                    no_encoder.store(true, Ordering::SeqCst);
                                 }
                                 paths::log(format!("[ffmpeg {}] {line}", tag2));
                                 // Keep the first line that says what went wrong:
@@ -617,6 +631,24 @@ fn spawn_recorder_thread(
                             retry_now = true;
                             break;
                         }
+                        // The screen isn't where Raven thought: Graphics Capture
+                        // finds it by its handle instead. (Not remembered for
+                        // later: an unplugged screen says the same.)
+                        if capture == ffmpeg::Capture::Duplication
+                            && no_such_output.load(Ordering::SeqCst)
+                            && monitor.hmonitor != 0
+                        {
+                            paths::log(format!("[{tag}] that GPU doesn't have this screen; switching to Windows Graphics Capture"));
+                            capture = ffmpeg::Capture::Graphics;
+                            retry_now = true;
+                            break;
+                        }
+                        if used != Encoder::X264 && encoder_refused.load(Ordering::SeqCst) {
+                            paths::log(format!("[{tag}] {} can't encode this screen; using x264 (CPU) for it", used.label()));
+                            on_cpu = true;
+                            retry_now = true;
+                            break;
+                        }
                         let msg = last_err.lock().clone();
                         let msg = if msg.is_empty() { format!("ffmpeg exited ({code})") } else { msg };
                         paths::log(format!("[{tag}] ffmpeg exited ({code}): {msg}"));
@@ -648,24 +680,21 @@ fn spawn_recorder_thread(
 
 #[cfg(test)]
 mod tests {
+    /// What worked and failed on the laptop from GitHub issue 1.
     #[test]
-    fn nvenc_only_on_nvidia_screens() {
-        use super::{Encoder, encoder_for_screen};
-        let screen = |vendor| crate::monitors::Monitor {
-            adapter: 0,
-            adapter_luid: 1,
-            adapter_vendor: vendor,
-            output: 0,
-            device_name: r"\\.\DISPLAY1".into(),
-            friendly_name: "Display 1".into(),
-            rect: Default::default(),
-            primary: true,
-            hmonitor: 0,
-        };
-        assert_eq!(encoder_for_screen(Encoder::Nvenc, &screen(0x10DE)), Encoder::Nvenc);
-        assert_eq!(encoder_for_screen(Encoder::Nvenc, &screen(0x8086)), Encoder::MediaFoundation);
-        assert_eq!(encoder_for_screen(Encoder::Nvenc, &screen(0x1002)), Encoder::MediaFoundation);
-        assert_eq!(encoder_for_screen(Encoder::X264, &screen(0x8086)), Encoder::X264);
+    fn picks_an_encoder_for_the_gpu() {
+        use super::{CaptureGpu, Encoder::*, encoder_for_gpu};
+        let gpu = |adapter, vendor| CaptureGpu { adapter, output: 0, vendor };
+        let (built_in, external) = (gpu(0, 0x1002), gpu(1, 0x10DE));
+        for chosen in [Nvenc, MediaFoundation] {
+            assert_eq!(encoder_for_gpu(chosen, built_in), MediaFoundation);
+            assert_eq!(encoder_for_gpu(chosen, external), Nvenc);
+        }
+        // One GPU: whatever was chosen.
+        for chosen in [Nvenc, MediaFoundation, X264] {
+            assert_eq!(encoder_for_gpu(chosen, gpu(0, 0x10DE)), chosen);
+        }
+        assert_eq!(encoder_for_gpu(X264, external), X264);
     }
 
     /// From a real log: the screen shows the cause, not the last line.

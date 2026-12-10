@@ -7,15 +7,21 @@ use windows::core::Interface;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Monitor {
-    /// DXGI adapter index as Raven sees it. ffmpeg may see another order:
-    /// use `adapter_for_ffmpeg` for `-init_hw_device d3d11va=x:N`.
+    /// DXGI adapter index as Raven sees it. ffmpeg may see things differently:
+    /// use `gpu_for_ffmpeg` for its arguments.
     pub adapter: u32,
     /// That adapter's LUID, which is the same in every process.
     pub adapter_luid: i64,
     /// PCI vendor of that adapter (0x10DE NVIDIA, 0x8086 Intel, 0x1002 AMD).
     pub adapter_vendor: u32,
-    /// Output index on that adapter (ddagrab `output_idx`).
+    /// Output index on that adapter, as Raven sees it.
     pub output: u32,
+    /// LUID of the GPU the screen is really wired to (0 if unknown). On
+    /// two-GPU laptops DXGI tells most programs that every screen is on the
+    /// NVIDIA GPU, so `adapter` can't be trusted for this.
+    pub wired_luid: i64,
+    /// Which of that GPU's screens this is.
+    pub wired_output: u32,
     /// `\\.\DISPLAYn`
     pub device_name: String,
     /// Human name such as "DELL U2720Q", falling back to "Display n".
@@ -50,8 +56,17 @@ fn wide_to_string(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..end])
 }
 
-/// Map `\\.\DISPLAYn` to the monitor's EDID friendly name.
-fn friendly_names() -> Vec<(String, String)> {
+/// What Windows' display configuration says about an active screen.
+struct Screen {
+    /// `\\.\DISPLAYn`
+    device_name: String,
+    /// EDID name; empty for most laptops' own screens.
+    friendly_name: String,
+    /// The GPU it's wired to.
+    luid: i64,
+}
+
+fn active_screens() -> Vec<Screen> {
     let mut out = Vec::new();
     unsafe {
         let mut npaths = 0u32;
@@ -86,20 +101,19 @@ fn friendly_names() -> Vec<(String, String)> {
             target.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
             target.header.adapterId = p.targetInfo.adapterId;
             target.header.id = p.targetInfo.id;
-            if DisplayConfigGetDeviceInfo(&mut target.header) != 0 {
-                continue;
-            }
-            let name = wide_to_string(&target.monitorFriendlyDeviceName);
-            if !name.is_empty() {
-                out.push((wide_to_string(&source.viewGdiDeviceName), name));
-            }
+            let named = DisplayConfigGetDeviceInfo(&mut target.header) == 0;
+            out.push(Screen {
+                device_name: wide_to_string(&source.viewGdiDeviceName),
+                friendly_name: if named { wide_to_string(&target.monitorFriendlyDeviceName) } else { String::new() },
+                luid: luid(p.sourceInfo.adapterId),
+            });
         }
     }
     out
 }
 
 pub fn enumerate() -> Vec<Monitor> {
-    let names = friendly_names();
+    let screens = active_screens();
     let mut out = Vec::new();
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
@@ -113,19 +127,24 @@ pub fn enumerate() -> Vec<Monitor> {
                 if let Ok(desc) = output.GetDesc() {
                     if desc.AttachedToDesktop.as_bool() {
                         let device_name = wide_to_string(&desc.DeviceName);
-                        let friendly = names
+                        let friendly = screens
                             .iter()
-                            .find(|(d, _)| *d == device_name)
-                            .map(|(_, n)| n.clone())
+                            .find(|s| s.device_name == device_name && !s.friendly_name.is_empty())
+                            .map(|s| s.friendly_name.clone())
                             .unwrap_or_else(|| {
                                 format!("Display {}", device_name.trim_start_matches(r"\\.\DISPLAY"))
                             });
                         let r = desc.DesktopCoordinates;
+                        let wired_luid = screens.iter().find(|s| s.device_name == device_name).map_or(0, |s| s.luid);
+                        // DXGI lists a GPU's screens in the same order either way.
+                        let wired_output = out.iter().filter(|m: &&Monitor| m.wired_luid == wired_luid).count() as u32;
                         out.push(Monitor {
                             adapter: a,
                             adapter_luid,
                             adapter_vendor,
                             output: o,
+                            wired_luid,
+                            wired_output,
                             device_name,
                             friendly_name: friendly,
                             rect: r,
@@ -149,43 +168,107 @@ fn luid(l: windows::Win32::Foundation::LUID) -> i64 {
     ((l.HighPart as i64) << 32) | l.LowPart as i64
 }
 
-/// The index ffmpeg must be given for `monitor`'s GPU. A GPU choice for
-/// ffmpeg.exe in Windows' graphics settings (which Raven makes on two-GPU
-/// laptops) reorders the GPUs ffmpeg sees, preferred one first. Passing
-/// Raven's own index then points the other screen at the wrong GPU, and it
-/// records nothing.
-pub fn adapter_for_ffmpeg(monitor: &Monitor, ffmpeg_preference: u32) -> u32 {
-    let preference = match ffmpeg_preference {
-        1 => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-        2 => DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-        _ => return monitor.adapter,
+/// Where ffmpeg finds a screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptureGpu {
+    /// For `-init_hw_device d3d11va=x:N`.
+    pub adapter: u32,
+    /// For ddagrab's `output_idx`.
+    pub output: u32,
+    /// PCI vendor of the GPU.
+    pub vendor: u32,
+}
+
+/// Where ffmpeg finds `monitor`, given Windows' GPU choice for ffmpeg.exe
+/// (`shell::gpu_preference`).
+pub fn gpu_for_ffmpeg(monitor: &Monitor, ffmpeg_preference: u32) -> CaptureGpu {
+    let order = match ffmpeg_preference {
+        1 => gpu_order(DXGI_GPU_PREFERENCE_MINIMUM_POWER),
+        2 => gpu_order(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE),
+        _ => Vec::new(),
     };
+    find_gpu(monitor, ffmpeg_preference, &order)
+}
+
+/// (LUID, vendor) of each GPU, in the order a program with that choice sees them.
+fn gpu_order(preference: DXGI_GPU_PREFERENCE) -> Vec<(i64, u32)> {
+    let mut out = Vec::new();
     unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory6>() else {
-            return monitor.adapter;
-        };
-        let mut i = 0u32;
-        while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, preference) {
-            if adapter.GetDesc1().is_ok_and(|d| luid(d.AdapterLuid) == monitor.adapter_luid) {
-                return i;
+        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory6>() {
+            while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(out.len() as u32, preference) {
+                out.push(adapter.GetDesc1().map(|d| (luid(d.AdapterLuid), d.VendorId)).unwrap_or((0, 0)));
             }
-            i += 1;
         }
     }
-    monitor.adapter
+    out
+}
+
+/// Without a GPU choice ffmpeg sees what Raven sees. Set to power saving
+/// (which Raven does on two-GPU laptops), it sees that GPU first, and each
+/// screen on the GPU it's wired to instead of all of them on the NVIDIA one.
+fn find_gpu(m: &Monitor, preference: u32, order: &[(i64, u32)]) -> CaptureGpu {
+    let find = |luid: i64, output: u32| {
+        let i = order.iter().position(|(l, _)| luid != 0 && *l == luid)?;
+        Some(CaptureGpu { adapter: i as u32, output, vendor: order[i].1 })
+    };
+    let wired = if preference == 1 { find(m.wired_luid, m.wired_output) } else { None };
+    wired
+        .or_else(|| find(m.adapter_luid, m.output))
+        .unwrap_or(CaptureGpu { adapter: m.adapter, output: m.output, vendor: m.adapter_vendor })
 }
 
 #[cfg(test)]
 mod tests {
-    /// With no GPU choice, ffmpeg sees Raven's order; with one, every
-    /// screen's GPU is still found (on one GPU the order can't differ).
+    use super::*;
+
+    const NVIDIA: (i64, u32) = (0xA, 0x10DE);
+    const AMD: (i64, u32) = (0xB, 0x1002);
+
+    /// A screen DXGI reports as output `output` of the NVIDIA GPU.
+    fn screen(output: u32, wired: (i64, u32)) -> Monitor {
+        Monitor {
+            adapter: 0,
+            adapter_luid: NVIDIA.0,
+            adapter_vendor: NVIDIA.1,
+            output,
+            wired_luid: wired.0,
+            wired_output: 0,
+            device_name: String::new(),
+            friendly_name: String::new(),
+            rect: RECT::default(),
+            primary: false,
+            hmonitor: 0,
+        }
+    }
+
+    /// The laptop from GitHub issue 1: both screens look like they're on the
+    /// NVIDIA GPU, but the built-in one is wired to the other.
     #[test]
-    fn finds_each_screens_gpu_for_ffmpeg() {
-        for m in super::enumerate() {
-            assert_eq!(super::adapter_for_ffmpeg(&m, 0), m.adapter);
-            for pref in [1, 2] {
-                let i = super::adapter_for_ffmpeg(&m, pref);
-                println!("{} on adapter {} (luid {:#x}); with GPU preference {pref}: {i}", m.device_name, m.adapter, m.adapter_luid);
+    fn finds_screens_on_a_two_gpu_laptop() {
+        let (built_in, external) = (screen(0, AMD), screen(1, NVIDIA));
+        let gpu = |adapter, output, vendor| CaptureGpu { adapter, output, vendor };
+        // ffmpeg on the power-saving GPU.
+        let order = [AMD, NVIDIA];
+        assert_eq!(find_gpu(&built_in, 1, &order), gpu(0, 0, AMD.1));
+        assert_eq!(find_gpu(&external, 1, &order), gpu(1, 0, NVIDIA.1));
+        // No choice made: ffmpeg sees what Raven sees.
+        assert_eq!(find_gpu(&built_in, 0, &[]), gpu(0, 0, NVIDIA.1));
+        assert_eq!(find_gpu(&external, 0, &[]), gpu(0, 1, NVIDIA.1));
+        // Wiring unknown: Raven's view is the best guess.
+        assert_eq!(find_gpu(&screen(1, (0, 0)), 1, &order), gpu(1, 1, NVIDIA.1));
+    }
+
+    /// On this PC: nothing changes where every screen is on one GPU.
+    #[test]
+    fn finds_this_pcs_screens() {
+        let screens = enumerate();
+        for m in &screens {
+            println!("{} adapter {} output {} luid {:#x}, wired {:#x} output {}", m.device_name, m.adapter, m.output, m.adapter_luid, m.wired_luid, m.wired_output);
+            let plain = gpu_for_ffmpeg(m, 0);
+            assert_eq!((plain.adapter, plain.output), (m.adapter, m.output));
+            if screens.iter().all(|s| s.adapter == 0 && s.wired_luid == s.adapter_luid) {
+                assert_eq!(gpu_for_ffmpeg(m, 1), plain);
+                assert_eq!(gpu_for_ffmpeg(m, 2), plain);
             }
         }
     }

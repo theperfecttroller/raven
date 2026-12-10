@@ -4,6 +4,11 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.10.6
+
+- **Fixed: laptops with two graphics chips, properly this time.** 0.10.5 could record the external screen under the built-in screen's name, and nothing for the external one. Raven now looks up which chip each screen is really wired to, and gives each screen an encoder that works on that chip.
+- If a chip still can't capture or encode a screen, Raven switches that screen to Windows Graphics Capture or to encoding on the CPU instead of showing an error.
+
 ## 0.10.5
 
 - **Smoother clips in heavy games:** when a game kept the graphics card fully busy, a clip could stutter down to about one picture a second even though the game ran smoothly. Raven's recording now gets to use the graphics card ahead of other programs, so it keeps up.

@@ -12,7 +12,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::JobObjects::*;
 
 use crate::config::{EncoderChoice, Quality, Settings};
-use crate::monitors::Monitor;
+use crate::monitors::{CaptureGpu, Monitor};
 use crate::paths;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -247,12 +247,19 @@ pub enum Capture {
 /// ffmpeg's message when Desktop Duplication refuses a screen.
 pub const DUPLICATION_UNSUPPORTED: &str = "Selected output not supported";
 
-/// Video filter + encoder args for the live capture of one monitor.
-pub fn capture_video_args(settings: &Settings, encoder: Encoder, monitor: &Monitor, capture: Capture) -> Vec<String> {
+/// ffmpeg's message when the GPU it was given doesn't have that screen.
+pub const NO_SUCH_OUTPUT: &str = "Failed to enumerate DXGI output";
+
+/// ffmpeg's messages when a GPU encoder can't work with the GPU the frames
+/// are on (NVENC, then Media Foundation).
+pub const ENCODER_REFUSED: [&str; 2] = ["OpenEncodeSessionEx failed", "Failed to set D3D manager"];
+
+/// Video filter + encoder args for the live capture of one monitor, found at `gpu`.
+pub fn capture_video_args(settings: &Settings, encoder: Encoder, monitor: &Monitor, gpu: CaptureGpu, capture: Capture) -> Vec<String> {
     let fps = settings.fps;
     let mouse = if settings.draw_mouse { 1 } else { 0 };
     let mut graph = match capture {
-        Capture::Duplication => format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse={mouse}", monitor.output),
+        Capture::Duplication => format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse={mouse}", gpu.output),
         // Graphics Capture only delivers a frame when the screen changes; the
         // fps filter makes the rate constant like ddagrab's, so keyframes and
         // segments stay evenly spaced in time.
@@ -261,7 +268,6 @@ pub fn capture_video_args(settings: &Settings, encoder: Encoder, monitor: &Monit
             monitor.hmonitor
         ),
     };
-    let adapter = crate::monitors::adapter_for_ffmpeg(monitor, crate::shell::gpu_preference(&paths::ffmpeg()));
     let monitor_height = monitor.height();
     // At native resolution the GPU encoders take ddagrab's D3D11 textures
     // directly (colour conversion happens on the GPU), which costs ~5% of a
@@ -280,7 +286,7 @@ pub fn capture_video_args(settings: &Settings, encoder: Encoder, monitor: &Monit
     graph.push_str("[v]");
     let mut a = vec![
         "-init_hw_device".to_string(),
-        format!("d3d11va=dx:{adapter}"),
+        format!("d3d11va=dx:{}", gpu.adapter),
         "-filter_hw_device".into(),
         "dx".into(),
         "-filter_complex".into(),
