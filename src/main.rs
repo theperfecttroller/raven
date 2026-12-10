@@ -16,6 +16,7 @@ mod medal;
 mod monitors;
 mod paths;
 mod player;
+mod popup;
 mod proc_audio;
 mod recorder;
 mod shell;

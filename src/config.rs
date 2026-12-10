@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use crate::hotkey::Hotkey;
+use crate::hotkey::{ClipTarget, Hotkey};
 use crate::paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +80,9 @@ pub struct MonitorSettings {
     pub device_name: String,
     pub enabled: bool,
     pub hotkey: Option<Hotkey>,
+    /// Saves a shorter clip (`Settings::short_clip_secs`) of this screen.
+    #[serde(default)]
+    pub short_hotkey: Option<Hotkey>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -88,6 +91,8 @@ pub struct Settings {
     pub clips_dir: PathBuf,
     /// Length of each saved clip, in seconds.
     pub clip_secs: u32,
+    /// Length of the clips saved with a screen's `short_hotkey`.
+    pub short_clip_secs: u32,
     pub fps: u32,
     pub quality: Quality,
     pub encoder: EncoderChoice,
@@ -116,6 +121,8 @@ pub struct Settings {
     pub start_minimized: bool,
     pub close_to_tray: bool,
     pub sound_on_clip: bool,
+    /// Show a small "Clip saved" popup on the clipped screen.
+    pub popup_on_clip: bool,
     /// The user's own clip sound (any audio file); `None` = built-in.
     pub clip_sound: Option<PathBuf>,
     /// Clip sound loudness in percent (up to 300, for PCs turned down low).
@@ -146,6 +153,7 @@ impl Default for Settings {
                 .unwrap_or_else(|| PathBuf::from("C:\\"))
                 .join("Raven"),
             clip_secs: 30,
+            short_clip_secs: 15,
             fps: 60,
             quality: Quality::High,
             encoder: EncoderChoice::Auto,
@@ -165,6 +173,7 @@ impl Default for Settings {
             start_minimized: true,
             close_to_tray: true,
             sound_on_clip: true,
+            popup_on_clip: true,
             clip_sound: None,
             clip_sound_volume: 100,
             upload_server: String::new(),
@@ -216,7 +225,7 @@ impl Settings {
     pub fn sync_monitors(&mut self, monitors: &[crate::monitors::Monitor]) {
         for (i, m) in monitors.iter().enumerate() {
             if !self.monitors.iter().any(|s| s.device_name == m.device_name) {
-                let used: Vec<Hotkey> = self.monitors.iter().filter_map(|s| s.hotkey).collect();
+                let used: Vec<Hotkey> = self.hotkeys().into_iter().map(|(h, _)| h).collect();
                 let hotkey = (0..12u32)
                     .map(|k| Hotkey::key(0x77 + ((i as u32 + k) % 5))) // VK_F8..VK_F12
                     .find(|h| !used.contains(h));
@@ -224,8 +233,58 @@ impl Settings {
                     device_name: m.device_name.clone(),
                     enabled: true,
                     hotkey,
+                    short_hotkey: None,
                 });
             }
+        }
+    }
+
+    /// How far back a clip of `target` goes. The replay buffer only holds
+    /// `clip_secs`, so a short clip can't be longer than that.
+    pub fn secs_for(&self, target: &ClipTarget) -> u32 {
+        match target {
+            ClipTarget::ShortScreen(_) => self.short_clip_secs.min(self.clip_secs),
+            ClipTarget::Screen(_) | ClipTarget::AllScreens => self.clip_secs,
+        }
+    }
+
+    /// Every hotkey that's set, with what it saves (disabled screens too).
+    pub fn hotkeys(&self) -> Vec<(Hotkey, ClipTarget)> {
+        let mut out = Vec::new();
+        for m in &self.monitors {
+            out.extend(m.hotkey.map(|h| (h, ClipTarget::Screen(m.device_name.clone()))));
+            out.extend(m.short_hotkey.map(|h| (h, ClipTarget::ShortScreen(m.device_name.clone()))));
+        }
+        out.extend(self.all_screens_hotkey.map(|h| (h, ClipTarget::AllScreens)));
+        out
+    }
+
+    pub fn hotkey(&self, target: &ClipTarget) -> Option<Hotkey> {
+        self.hotkeys().into_iter().find(|(_, t)| t == target).map(|(h, _)| h)
+    }
+
+    /// Set or remove (`None`) a hotkey. A hotkey does one thing only, so
+    /// whatever else used the same one loses it.
+    pub fn set_hotkey(&mut self, target: &ClipTarget, hotkey: Option<Hotkey>) {
+        if hotkey.is_some() {
+            let same = |h: &mut Option<Hotkey>| {
+                if *h == hotkey {
+                    *h = None;
+                }
+            };
+            same(&mut self.all_screens_hotkey);
+            for m in &mut self.monitors {
+                same(&mut m.hotkey);
+                same(&mut m.short_hotkey);
+            }
+        }
+        let slot = match target {
+            ClipTarget::AllScreens => Some(&mut self.all_screens_hotkey),
+            ClipTarget::Screen(dev) => self.monitor_mut(dev).map(|m| &mut m.hotkey),
+            ClipTarget::ShortScreen(dev) => self.monitor_mut(dev).map(|m| &mut m.short_hotkey),
+        };
+        if let Some(slot) = slot {
+            *slot = hotkey;
         }
     }
 
@@ -235,5 +294,43 @@ impl Settings {
 
     pub fn monitor_mut(&mut self, device_name: &str) -> Option<&mut MonitorSettings> {
         self.monitors.iter_mut().find(|m| m.device_name == device_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn two_screens() -> Settings {
+        // As 0.10.6 saved it: no short_hotkey yet.
+        serde_json::from_str(
+            r#"{ "clip_secs": 60, "monitors": [
+                { "device_name": "A", "enabled": true, "hotkey": { "vk": 119, "ctrl": false, "alt": false, "shift": false, "win": false } },
+                { "device_name": "B", "enabled": true, "hotkey": null } ] }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_hotkey_does_one_thing() {
+        let (f8, short_b) = (Hotkey::key(0x77), ClipTarget::ShortScreen("B".into()));
+        let mut s = two_screens();
+        assert_eq!(s.hotkeys(), [(f8, ClipTarget::Screen("A".into()))]);
+        s.set_hotkey(&short_b, Some(f8));
+        assert_eq!(s.hotkeys(), [(f8, short_b.clone())]);
+        s.set_hotkey(&ClipTarget::AllScreens, Some(f8));
+        assert_eq!(s.hotkeys(), [(f8, ClipTarget::AllScreens)]);
+        // Removing one leaves the others alone.
+        s.set_hotkey(&short_b, None);
+        assert_eq!(s.hotkey(&ClipTarget::AllScreens), Some(f8));
+    }
+
+    #[test]
+    fn short_clips_fit_the_buffer() {
+        let (a, short_a) = (ClipTarget::Screen("A".into()), ClipTarget::ShortScreen("A".into()));
+        let mut s = two_screens();
+        assert_eq!((s.secs_for(&a), s.secs_for(&short_a)), (60, 15));
+        (s.clip_secs, s.short_clip_secs) = (15, 30);
+        assert_eq!((s.secs_for(&a), s.secs_for(&short_a)), (15, 15));
     }
 }

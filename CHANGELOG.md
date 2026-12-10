@@ -4,6 +4,13 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.10.7
+
+- **A second hotkey for short clips:** give each screen another hotkey that saves less, for example the last 15 seconds instead of the full minute. Set the key and the length in Settings → Screens & hotkeys.
+- **"Clip saved" popup:** a small popup in the corner of the screen you clipped, over your game, once the clip is saved (or if it couldn't be). It isn't recorded into your clips. Games in exclusive fullscreen hide it. Turn it off in Settings → App.
+- **Fixed: "Pause recording" froze Raven.** Pausing from the tray or Settings works again.
+- **Fixed: some settings only took effect after a restart**, such as turning the clip sound or auto-cleanup on or off.
+
 ## 0.10.6
 
 - **Fixed: laptops with two graphics chips, properly this time.** 0.10.5 could record the external screen under the built-in screen's name, and nothing for the external one. Raven now looks up which chip each screen is really wired to, and gives each screen an encoder that works on that chip.

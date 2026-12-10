@@ -14,12 +14,14 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::audio::{self, PipeFeed, Source, SourceKind};
 use crate::config::Settings;
 use crate::events::AppEvent;
+use crate::hotkey::ClipTarget;
 use crate::ffmpeg::{self, Encoder};
 use crate::foreground;
 use crate::library::Library;
 use crate::monitors::{self, CaptureGpu, Monitor};
 use crate::paths;
 use crate::app_audio;
+use crate::popup;
 use crate::shell;
 
 const SEGMENT_SECS: u32 = 2;
@@ -124,6 +126,9 @@ struct Inner {
     delay: Duration,
     encoder: Option<Encoder>,
     paused: bool,
+    /// Counts `apply` calls, so one that's still starting up can tell that a
+    /// newer one replaced it.
+    applied: u64,
     /// When each screen (device name) was last clipped, for the cooldown.
     last_clip: HashMap<String, Instant>,
 }
@@ -146,6 +151,7 @@ impl Capture {
                 delay: Duration::ZERO,
                 encoder: None,
                 paused: false,
+                applied: 0,
                 last_clip: HashMap::new(),
             })),
             library,
@@ -179,28 +185,37 @@ impl Capture {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        let settings = {
+        // `apply` takes the lock itself, so it has to be free again by then.
+        let (settings, monitors) = {
             let mut inner = self.inner.lock();
             inner.paused = paused;
-            inner.settings.clone()
+            (inner.settings.clone(), inner.monitors.clone())
         };
-        self.apply(settings, self.inner.lock().monitors.clone());
+        self.apply(settings, monitors);
+    }
+
+    /// Take over settings that don't affect what's being recorded (the clip
+    /// sound, the popup, ...) without restarting it.
+    pub fn set_settings(&self, settings: Settings) {
+        self.inner.lock().settings = settings;
     }
 
     /// (Re)start everything for the given settings. Runs the slow parts
     /// (encoder probe, audio device open) on a background thread.
     pub fn apply(&self, settings: Settings, monitors: Vec<Monitor>) {
-        {
+        let applied = {
             let mut inner = self.inner.lock();
             inner.recorders.clear(); // stops old ffmpeg processes
             inner.sources.clear();
+            inner.applied += 1;
             inner.settings = settings.clone();
             inner.monitors = monitors.clone();
             if inner.paused {
                 let _ = self.events.send(AppEvent::StatusChanged);
                 return;
             }
-        }
+            inner.applied
+        };
         let this = self.clone();
         std::thread::spawn(move || {
             let encoder = ffmpeg::resolve_encoder(settings.encoder);
@@ -226,7 +241,7 @@ impl Capture {
                 }
             }
             let mut inner = this.inner.lock();
-            if inner.settings != settings || inner.paused {
+            if inner.applied != applied || inner.paused {
                 return; // superseded by a newer apply()
             }
             inner.encoder = Some(encoder);
@@ -268,20 +283,15 @@ impl Capture {
         inner.sources.clear();
     }
 
-    /// Save the last N seconds of `device` as a clip (async).
-    pub fn save_clip(&self, device: &str) {
-        self.save(Some(device));
-    }
-
-    /// Save a clip of every recording screen at once (async).
-    pub fn save_all(&self) {
-        self.save(None);
-    }
-
-    fn save(&self, only: Option<&str>) {
+    /// Save the last seconds of a screen (or of all of them) as a clip (async).
+    pub fn save(&self, target: &ClipTarget) {
+        let only = match target {
+            ClipTarget::Screen(device) | ClipTarget::ShortScreen(device) => Some(device.as_str()),
+            ClipTarget::AllScreens => None,
+        };
         let pressed = SystemTime::now();
         let now = Instant::now();
-        let (jobs, settings, tracks, delay) = {
+        let (jobs, settings, secs, tracks, delay) = {
             let mut inner = self.inner.lock();
             let recs: Vec<(PathBuf, Monitor)> = inner
                 .recorders
@@ -290,8 +300,16 @@ impl Capture {
                 .map(|r| (r.dir.clone(), r.monitor.clone()))
                 .collect();
             if recs.is_empty() {
-                let msg = if only.is_some() { "That monitor isn't recording." } else { "No screen is recording." };
+                let msg = match only {
+                    _ if inner.paused => "Recording is paused.",
+                    Some(_) => "That monitor isn't recording.",
+                    None => "No screen is recording.",
+                };
                 let _ = self.events.send(AppEvent::ClipFailed(msg.into()));
+                if inner.settings.popup_on_clip {
+                    let clipped = inner.monitors.iter().filter(|m| only.map_or(m.primary, |d| m.device_name == d));
+                    clipped.for_each(|m| popup::show(m, "No clip saved", msg, false));
+                }
                 return;
             }
             // Ignore a second press on the same screen within the cooldown.
@@ -305,9 +323,10 @@ impl Capture {
             for (_, m) in &recs {
                 inner.last_clip.insert(m.device_name.clone(), now);
             }
-            let window = Duration::from_secs(inner.settings.clip_secs as u64 + 2) + inner.delay;
+            let secs = inner.settings.secs_for(target);
+            let window = Duration::from_secs(secs as u64 + 2) + inner.delay;
             let tracks = clip_tracks(&inner.sources, window, !inner.delay.is_zero());
-            (recs, inner.settings.clone(), tracks, inner.delay)
+            (recs, inner.settings.clone(), secs, tracks, inner.delay)
         };
         if settings.sound_on_clip {
             shell::play_clip_sound();
@@ -334,8 +353,13 @@ impl Capture {
                 let settle = Settle(events.clone(), key);
                 // Let the current segment pick up the moment the key was pressed.
                 std::thread::sleep(Duration::from_millis(600) + delay);
-                match build_clip(&dir, &settings, &tracks, &app, &monitor, &library, pressed, delay) {
+                match build_clip(&dir, &settings, secs, &tracks, &app, &monitor, &library, pressed, delay) {
                     Ok(id) => {
+                        if settings.popup_on_clip {
+                            let clip = library.lock().clip(id);
+                            let detail = clip.map(|c| format!("{} · {:.0} s", c.app, c.duration)).unwrap_or_default();
+                            popup::show(&monitor, "Clip saved", &detail, true);
+                        }
                         let _ = events.send(AppEvent::ClipSaved(id));
                         drop(settle);
                         if settings.auto_cleanup {
@@ -346,6 +370,9 @@ impl Capture {
                         }
                     }
                     Err(e) => {
+                        if settings.popup_on_clip {
+                            popup::show(&monitor, "No clip saved", &e.to_string(), false);
+                        }
                         let _ = events.send(AppEvent::ClipFailed(e.to_string()));
                         drop(settle);
                     }
@@ -396,6 +423,7 @@ fn sanitize(name: &str) -> String {
 fn build_clip(
     dir: &Path,
     settings: &Settings,
+    secs: u32,
     tracks: &[ffmpeg::ClipTrack],
     app: &str,
     monitor: &Monitor,
@@ -446,7 +474,7 @@ fn build_clip(
         }
     }
 
-    let want = (settings.clip_secs.div_ceil(SEGMENT_SECS) + 1) as usize;
+    let want = (secs.div_ceil(SEGMENT_SECS) + 1) as usize;
     let take: Vec<PathBuf> = segs.iter().rev().take(want).rev().map(|(_, p)| p.clone()).collect();
 
     let now = chrono::Local::now();
@@ -695,6 +723,20 @@ mod tests {
             assert_eq!(encoder_for_gpu(chosen, gpu(0, 0x10DE)), chosen);
         }
         assert_eq!(encoder_for_gpu(X264, external), X264);
+    }
+
+    /// Pausing used to wait forever on a lock it was holding itself.
+    #[test]
+    fn pausing_returns() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (events, _keep) = crossbeam_channel::unbounded();
+            let library = std::sync::Arc::new(parking_lot::Mutex::new(crate::library::Library::in_memory()));
+            let capture = super::Capture::new(library, events);
+            capture.set_paused(true);
+            let _ = done.send(capture.is_paused());
+        });
+        assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
     }
 
     /// From a real log: the screen shows the cause, not the last line.

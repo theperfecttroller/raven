@@ -32,6 +32,7 @@ change this in Settings). Launching it again just brings the window back.
 | Screen 1    | F8                 |
 | Screen 2    | F9                 |
 | All screens | none (set one)     |
+| Short clips | none (one per screen, saves the last 15 s by default) |
 
 Change them in **Settings → Screens & hotkeys**. Hotkeys pass through to the
 game, and mouse side buttons (Mouse 4/5) work too. Presses within one second
@@ -41,7 +42,9 @@ save two clips.
 ## Features
 
 - Per-monitor replay buffers, each with its own hotkey and on/off switch, plus
-  an optional hotkey that clips every screen at once
+  an optional hotkey that clips every screen at once and an optional second
+  one per screen for shorter clips
+- A "Clip saved" popup over the game that stays out of the recording
 - Audio on **separate tracks**: Discord, Spotify, System and Microphone, each
   with its own volume in the player. System is split by app (game, browser,
   "Other" for Windows sounds) under one foldable System slider. Choose which

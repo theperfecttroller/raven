@@ -25,7 +25,7 @@ use crate::changelog;
 use crate::clip_view::{ClipView, ClipViewEvent};
 use crate::config::{EncoderChoice, Quality, Resolution, Settings};
 use crate::events::AppEvent;
-use crate::hotkey::{self, HotkeyEvent};
+use crate::hotkey::{self, ClipTarget, HotkeyEvent};
 use crate::library::{Album, Clip, Library};
 use crate::disk;
 use crate::medal;
@@ -100,7 +100,7 @@ pub struct RavenApp {
     upload_key_input: Entity<InputState>,
     /// Settings → clip sound volume, in percent.
     clip_volume: Entity<SliderState>,
-    capturing_for: Option<String>,
+    capturing_for: Option<ClipTarget>,
     mic_select: Entity<SelectState<Vec<String>>>,
     /// "Add app" for apps on their own track: apps playing sound right now.
     app_select: Entity<SelectState<Vec<String>>>,
@@ -174,6 +174,14 @@ impl RavenApp {
                 settings.clip_secs,
                 true,
                 |s, v| s.clip_secs = v,
+                window,
+                cx,
+            ),
+            short_clip_len: Self::setting_select(
+                [5u32, 10, 15, 20, 30].map(|n| (n, clip_len_label(n))).to_vec(),
+                settings.short_clip_secs,
+                false,
+                |s, v| s.short_clip_secs = v,
                 window,
                 cx,
             ),
@@ -705,23 +713,9 @@ impl RavenApp {
                 cx.notify();
             }
             AppEvent::Hotkey(HotkeyEvent::Captured(hk)) => {
-                if let Some(dev) = self.capturing_for.take() {
-                    self.update_settings(false, cx, |s| {
-                        // A hotkey does one thing only.
-                        for m in s.monitors.iter_mut() {
-                            if m.hotkey == Some(hk) {
-                                m.hotkey = None;
-                            }
-                        }
-                        if s.all_screens_hotkey == Some(hk) {
-                            s.all_screens_hotkey = None;
-                        }
-                        if dev == hotkey::ALL_SCREENS {
-                            s.all_screens_hotkey = Some(hk);
-                        } else if let Some(m) = s.monitor_mut(&dev) {
-                            m.hotkey = Some(hk);
-                        }
-                    });
+                if let Some(target) = self.capturing_for.take() {
+                    self.update_settings(false, cx, |s| s.set_hotkey(&target, Some(hk)));
+                    cx.notify(); // also when the same key was pressed again
                 }
             }
             AppEvent::Hotkey(HotkeyEvent::CaptureCancelled) => {
@@ -945,6 +939,8 @@ impl RavenApp {
             .map(|m| (&m.device_name, m.enabled)));
         if restart || monitors_changed {
             self.capture.apply(self.settings.clone(), self.monitors.clone());
+        } else {
+            self.capture.set_settings(self.settings.clone());
         }
         if self.settings.auto_cleanup && (!before.auto_cleanup || before.max_library_gb != self.settings.max_library_gb) {
             let n = self.library.lock().cleanup(self.settings.max_library_gb);
@@ -2007,11 +2003,66 @@ impl RavenApp {
         .detach();
     }
 
+    /// The button that shows and changes a clip hotkey, with an x to remove
+    /// it. `i` keeps the buttons' ids apart.
+    fn hotkey_button(&self, i: usize, target: ClipTarget, cx: &mut Context<Self>) -> Div {
+        let hk = self.settings.hotkey(&target);
+        let capturing = self.capturing_for.as_ref() == Some(&target);
+        let to_clear = target.clone();
+        h_flex()
+            .flex_none()
+            .gap_4()
+            .items_center()
+            .child(
+                button(("hotkey", i))
+                    .label(if capturing {
+                        "Press a key… (Esc cancels)".to_string()
+                    } else {
+                        hk.map(|h| h.display()).unwrap_or_else(|| "Set hotkey".into())
+                    })
+                    .when(capturing, |b| b.primary())
+                    .when(!capturing, |b| b.outline())
+                    .small()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let start = this.capturing_for.as_ref() != Some(&target);
+                        this.capturing_for = start.then(|| target.clone());
+                        hotkey::set_capturing(start);
+                        cx.notify();
+                    })),
+            )
+            .when(hk.is_some(), |d| {
+                d.child(button(("clear-hotkey", i)).icon(IconName::Close).ghost().xsmall().tooltip("Remove hotkey").on_click(
+                    cx.listener(move |this, _, _, cx| this.update_settings(false, cx, |s| s.set_hotkey(&to_clear, None))),
+                ))
+            })
+    }
+
+    /// Each screen's optional second hotkey, for shorter clips.
+    fn render_short_clips(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows: Vec<AnyElement> = self
+            .monitors
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let title = format!("Short clip of Screen {}", i + 1);
+                let target = ClipTarget::ShortScreen(m.device_name.clone());
+                let button = self.hotkey_button(100 + i, target, cx);
+                self.setting_row(&title, Some(&m.friendly_name), button, cx).into_any_element()
+            })
+            .collect();
+        v_flex()
+            .child(self.setting_row(
+                "Short clip length",
+                Some("A second, optional hotkey for each screen that saves less. Never longer than the normal clip length."),
+                Self::dropdown(&self.selects.short_clip_len, SELECT_W),
+                cx,
+            ))
+            .children(rows)
+    }
+
     /// Optional hotkey that clips every screen at once.
     fn render_all_screens_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let hk = self.settings.all_screens_hotkey;
-        let capturing = self.capturing_for.as_deref() == Some(hotkey::ALL_SCREENS);
         h_flex()
             .py_3()
             .gap_4()
@@ -2031,38 +2082,13 @@ impl RavenApp {
                             .child("Saves a clip of every screen at once. Optional."),
                     ),
             )
-            .child(
-                button("hotkey-all")
-                    .label(if capturing {
-                        "Press a key… (Esc cancels)".to_string()
-                    } else {
-                        hk.map(|h| h.display()).unwrap_or_else(|| "Set hotkey".into())
-                    })
-                    .when(capturing, |b| b.primary())
-                    .when(!capturing, |b| b.outline())
-                    .small()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.capturing_for.as_deref() == Some(hotkey::ALL_SCREENS) {
-                            this.capturing_for = None;
-                            hotkey::set_capturing(false);
-                        } else {
-                            this.capturing_for = Some(hotkey::ALL_SCREENS.to_string());
-                            hotkey::set_capturing(true);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .when(hk.is_some(), |d| {
-                d.child(button("clear-hotkey-all").icon(IconName::Close).ghost().xsmall().tooltip("Remove hotkey").on_click(
-                    cx.listener(|this, _, _, cx| this.update_settings(false, cx, |s| s.all_screens_hotkey = None)),
-                ))
-            })
+            .child(self.hotkey_button(99, ClipTarget::AllScreens, cx))
             .child(
                 button("clip-now-all")
                     .label("Clip now")
                     .ghost()
                     .small()
-                    .on_click(cx.listener(|this, _, _, _| this.capture.save_all())),
+                    .on_click(cx.listener(|this, _, _, _| this.capture.save(&ClipTarget::AllScreens))),
             )
             // Lines up with the per-screen on/off switches above.
             .child(div().w(px(36.)))
@@ -2080,7 +2106,6 @@ impl RavenApp {
         let monitors = v_flex().children(self.monitors.clone().into_iter().enumerate().map(|(i, m)| {
             let ms = s.monitor(&m.device_name).cloned();
             let enabled = ms.as_ref().map(|x| x.enabled).unwrap_or(true);
-            let hk = ms.as_ref().and_then(|x| x.hotkey);
             let status = statuses.iter().find(|(x, _)| x.device_name == m.device_name).map(|(_, s)| s.clone());
             let (status_text, status_color) = match status {
                 Some(RecStatus::Recording) => ("Recording".to_string(), theme.green),
@@ -2089,10 +2114,7 @@ impl RavenApp {
                 Some(RecStatus::Paused) => ("Paused".to_string(), theme.muted_foreground),
                 _ => ("Off".to_string(), theme.muted_foreground),
             };
-            let capturing = self.capturing_for.as_deref() == Some(m.device_name.as_str());
-            let dev = m.device_name.clone();
-            let dev2 = m.device_name.clone();
-            let dev3 = m.device_name.clone();
+            let target = ClipTarget::Screen(m.device_name.clone());
             h_flex()
                 .py_3()
                 .gap_4()
@@ -2107,41 +2129,9 @@ impl RavenApp {
                         .child(div().text_sm().font_medium().child(format!("Screen {} — {}", i + 1, m.label())))
                         .child(div().text_xs().text_color(status_color).line_clamp(2).child(status_text)),
                 )
-                .child(
-                    button(("hotkey", i))
-                        .label(if capturing {
-                            "Press a key… (Esc cancels)".to_string()
-                        } else {
-                            hk.map(|h| h.display()).unwrap_or_else(|| "Set hotkey".into())
-                        })
-                        .when(capturing, |b| b.primary())
-                        .when(!capturing, |b| b.outline())
-                        .small()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.capturing_for.as_deref() == Some(dev.as_str()) {
-                                this.capturing_for = None;
-                                hotkey::set_capturing(false);
-                            } else {
-                                this.capturing_for = Some(dev.clone());
-                                hotkey::set_capturing(true);
-                            }
-                            cx.notify();
-                        })),
-                )
-                .when(hk.is_some(), |d| {
-                    d.child(button(("clear-hotkey", i)).icon(IconName::Close).ghost().xsmall().tooltip("Remove hotkey").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            let dev = dev3.clone();
-                            this.update_settings(false, cx, |s| {
-                                if let Some(m) = s.monitor_mut(&dev) {
-                                    m.hotkey = None;
-                                }
-                            })
-                        }),
-                    ))
-                })
+                .child(self.hotkey_button(i, target.clone(), cx))
                 .child(button(("clip-now", i)).label("Clip now").ghost().small().on_click(cx.listener(
-                    move |this, _, _, _| this.capture.save_clip(&dev2),
+                    move |this, _, _, _| this.capture.save(&target),
                 )))
                 .child(switch(("mon-enabled", i)).checked(enabled).on_click(cx.listener({
                     let dev = m.device_name.clone();
@@ -2173,6 +2163,7 @@ impl RavenApp {
                     ))
                     .child(monitors)
                     .when(self.monitors.len() > 1, |d| d.child(self.render_all_screens_row(cx)))
+                    .child(self.render_short_clips(cx))
                     .child(
                         h_flex().pt_2().child(button("refresh-monitors").label("Re-detect screens").ghost().small().on_click(
                             cx.listener(|this, _, _, cx| {
@@ -2328,6 +2319,15 @@ impl RavenApp {
                         switch("totray").checked(s.close_to_tray).on_click(cx.listener(|this, v: &bool, _, cx| {
                             let v = *v;
                             this.update_settings(false, cx, |s| s.close_to_tray = v)
+                        })),
+                        cx,
+                    ))
+                    .child(self.setting_row(
+                        "Show a popup when a clip is saved",
+                        Some("In the corner of the screen you clipped, over your game. It isn't recorded, and games in exclusive fullscreen hide it."),
+                        switch("popup").checked(s.popup_on_clip).on_click(cx.listener(|this, v: &bool, _, cx| {
+                            let v = *v;
+                            this.update_settings(false, cx, |s| s.popup_on_clip = v)
                         })),
                         cx,
                     ))
@@ -2831,6 +2831,7 @@ impl Render for RavenApp {
 /// Dropdowns for the settings that used to be rows of buttons.
 struct SettingSelects {
     clip_len: Entity<SelectState<Vec<String>>>,
+    short_clip_len: Entity<SelectState<Vec<String>>>,
     fps: Entity<SelectState<Vec<String>>>,
     quality: Entity<SelectState<Vec<String>>>,
     resolution: Entity<SelectState<Vec<String>>>,
@@ -2930,15 +2931,11 @@ fn set_window_icon(hwnd: isize) {
 // ---------- helpers ----------
 
 pub fn apply_hotkeys(settings: &Settings) {
-    hotkey::set_bindings(
-        settings
-            .monitors
-            .iter()
-            .filter(|m| m.enabled)
-            .filter_map(|m| m.hotkey.map(|h| (h, m.device_name.clone())))
-            .chain(settings.all_screens_hotkey.map(|h| (h, hotkey::ALL_SCREENS.to_string())))
-            .collect(),
-    );
+    let on = |target: &ClipTarget| match target {
+        ClipTarget::Screen(dev) | ClipTarget::ShortScreen(dev) => settings.monitor(dev).is_some_and(|m| m.enabled),
+        ClipTarget::AllScreens => true,
+    };
+    hotkey::set_bindings(settings.hotkeys().into_iter().filter(|(_, t)| on(t)).collect());
 }
 
 /// Forward hook events: clip hotkeys go straight to the recorder (no UI
@@ -2947,8 +2944,7 @@ pub fn start_hotkey_dispatch(rx: Receiver<HotkeyEvent>, capture: Capture, ui: Se
     std::thread::spawn(move || {
         for ev in rx {
             match ev {
-                HotkeyEvent::Triggered(dev) if dev == hotkey::ALL_SCREENS => capture.save_all(),
-                HotkeyEvent::Triggered(dev) => capture.save_clip(&dev),
+                HotkeyEvent::Triggered(target) => capture.save(&target),
                 other => {
                     let _ = ui.send(AppEvent::Hotkey(other));
                 }

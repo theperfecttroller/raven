@@ -19,8 +19,14 @@ pub const VK_MOUSE_MIDDLE: u32 = 0x04;
 pub const VK_MOUSE_X1: u32 = 0x05;
 pub const VK_MOUSE_X2: u32 = 0x06;
 
-/// Binding target that clips every screen at once.
-pub const ALL_SCREENS: &str = "*";
+/// What a clip hotkey saves. Screens are given by device name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipTarget {
+    Screen(String),
+    /// A screen's shorter clip.
+    ShortScreen(String),
+    AllScreens,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Hotkey {
@@ -97,9 +103,8 @@ fn is_modifier(vk: u32) -> bool {
 /// What the hook reports back to the app.
 #[derive(Debug, Clone)]
 pub enum HotkeyEvent {
-    /// A bound hotkey fired; payload is the monitor device name, or
-    /// [`ALL_SCREENS`].
-    Triggered(String),
+    /// A bound hotkey fired.
+    Triggered(ClipTarget),
     /// Key captured while in "press a key" mode.
     Captured(Hotkey),
     /// Capture cancelled with Escape.
@@ -107,7 +112,7 @@ pub enum HotkeyEvent {
 }
 
 struct HookState {
-    bindings: Vec<(Hotkey, String)>,
+    bindings: Vec<(Hotkey, ClipTarget)>,
     capturing: bool,
     down: HashSet<u32>,
     tx: Sender<HotkeyEvent>,
@@ -140,7 +145,7 @@ pub fn start(tx: Sender<HotkeyEvent>) {
         .expect("spawn hotkey thread");
 }
 
-pub fn set_bindings(bindings: Vec<(Hotkey, String)>) {
+pub fn set_bindings(bindings: Vec<(Hotkey, ClipTarget)>) {
     if let Some(s) = STATE.get() {
         s.lock().bindings = bindings;
     }
@@ -190,9 +195,9 @@ fn on_press(vk: u32) -> bool {
         return false;
     }
     let hk = current(vk);
-    for (b, device) in &s.bindings {
+    for (b, target) in &s.bindings {
         if *b == hk {
-            let _ = s.tx.send(HotkeyEvent::Triggered(device.clone()));
+            let _ = s.tx.send(HotkeyEvent::Triggered(target.clone()));
         }
     }
     false // always let the key reach the game

@@ -140,7 +140,16 @@ CREATE TABLE IF NOT EXISTS clip_tags (
 
 impl Library {
     pub fn open() -> Result<Self> {
-        let conn = Connection::open(paths::database_file())?;
+        Self::with(Connection::open(paths::database_file())?)
+    }
+
+    /// An empty library that is never written to disk.
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self::with(Connection::open_in_memory().expect("open database")).expect("create tables")
+    }
+
+    fn with(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
         // Trash columns, added after the first release.
         let cols: Vec<String> = {
