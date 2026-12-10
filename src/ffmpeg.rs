@@ -824,16 +824,17 @@ mod tests {
     use super::*;
 
     /// Without admin rights too, on an ffmpeg that opens the GPU the way a
-    /// recording does. A PC without a GPU (CI) has nothing to raise.
+    /// recording does. A PC without a GPU (CI) has nothing to raise. Skipped
+    /// where ffmpeg isn't installed (GitHub's build machine).
     #[test]
     fn boosts_a_recording() {
-        let mut child = command(&paths::ffmpeg())
+        let started = command(&paths::ffmpeg())
             .args(["-v", "error", "-init_hw_device", "d3d11va=dx:0", "-re", "-f", "lavfi"])
             .args(["-i", "testsrc=size=320x240:rate=30:duration=4", "-f", "null", "-"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .spawn();
+        let Ok(mut child) = started else { return };
         boost_priority(&child, "test");
         let class = unsafe { windows::Win32::System::Threading::GetPriorityClass(HANDLE(child.as_raw_handle())) };
         let gpu = raise_gpu_priority(child.id());
