@@ -184,11 +184,27 @@ impl ClipView {
             }
         });
 
-        let path = clip.path.clone();
-        let probe_job = cx.background_executor().spawn(async move { MediaInfo::probe(&path) });
+        let (id, path, known) = (clip.id, clip.path.clone(), clip.duration);
+        let library2 = library.clone();
+        let probe_job = cx.background_executor().spawn(async move {
+            let info = MediaInfo::probe(&path);
+            // The file was replaced outside Raven (an original put back from
+            // the Recycle Bin, say): update the library's length and picture.
+            let differs = |d: f64| (d - info.duration).abs() > 0.5;
+            let replaced = info.duration > 0.0 && differs(known) && {
+                let mut library = library2.lock();
+                library.refresh_clip(id).is_ok() && library.clip(id).is_some_and(|c| !differs(c.duration))
+            };
+            (info, replaced)
+        });
         let probe = cx.spawn_in(window, async move |this, cx| {
-            let info = probe_job.await;
+            let (info, replaced) = probe_job.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if replaced {
+                    // Start over: the sliders were made for the old length.
+                    cx.emit(ClipViewEvent::Open(id));
+                    return;
+                }
                 this.tracks_on = vec![true; info.tracks.len()];
                 let mut volume_slider = || {
                     let s = cx.new(|_| SliderState::new().min(0.0).max(200.0).step(5.0).default_value(100.0));

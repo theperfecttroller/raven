@@ -4,6 +4,11 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.10.8
+
+- **Fixed: trimmed clips came out minutes long, in slow motion.** Since 0.10.3, trimming a clip could stretch its video to several times its length while the sound stayed normal. Trims come out right again, and Raven now checks the length of each one.
+- If you have a stretched clip you saved with "Replace original", the original is in the Recycle Bin. Put it back and open it in Raven to trim it again.
+
 ## 0.10.7
 
 - **A second hotkey for short clips:** give each screen another hotkey that saves less, for example the last 15 seconds instead of the full minute. Set the key and the length in Settings → Screens & hotkeys.

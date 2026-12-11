@@ -648,6 +648,9 @@ struct VideoFrames {
     /// Size and checksum of the codec setup (H.264 SPS/PPS); two pieces of
     /// video can only be joined when it's the same.
     setup: String,
+    /// Ticks per second the file counts its video time in: 90000 for clips as
+    /// recorded, 15360 for re-encoded ones.
+    timescale: u32,
     /// Each frame's time in seconds from the start of the file (the timeline
     /// `-ss` uses), in file order.
     times: Vec<f64>,
@@ -680,6 +683,7 @@ impl VideoFrames {
                 v.setup = rest.trim().to_string();
             } else if let Some(rest) = line.strip_prefix("#tb 0:") {
                 let (n, d) = rest.trim().split_once('/')?;
+                v.timescale = d.trim().parse().ok()?;
                 tb = Some(n.trim().parse::<f64>().ok()? / d.trim().parse::<f64>().ok()?);
             } else if line.starts_with("0,") {
                 let f: Vec<&str> = line.split(',').map(str::trim).collect();
@@ -763,6 +767,9 @@ fn quick_trim(
         Ok(())
     };
 
+    // Both pieces have to count time in the same units: joining doesn't
+    // convert them, so the second one would play too slow or too fast.
+    let timescale = src.timescale.to_string();
     let mut entries = String::new();
     if key > first {
         // The frames before the keyframe, re-encoded on their own.
@@ -772,7 +779,7 @@ fn quick_trim(
             .args(["-t", &format!("{:.6}", key_at - start - half / 2.0)])
             .args(["-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-pix_fmt", "nv12"])
             .args(encoder.args(quality, 60))
-            .args(["-bsf:v", BT709_TAGS])
+            .args(["-bsf:v", BT709_TAGS, "-video_track_timescale", &timescale])
             .arg(&head))?;
         let h = VideoFrames::scan(&head)?;
         if h.setup != src.setup {
@@ -797,7 +804,7 @@ fn quick_trim(
         .args(["-loglevel", "error", "-i"])
         .arg(input)
         .args(["-ss", &format!("{:.6}", key_at - half), "-to", &format!("{:.6}", end - half)])
-        .args(["-map", "0:v:0", "-an", "-c", "copy"])
+        .args(["-map", "0:v:0", "-an", "-c", "copy", "-video_track_timescale", &timescale])
         .arg(&tail))?;
     entries.push_str(&concat_entry(&tail));
     std::fs::write(&list, entries)?;
@@ -815,6 +822,11 @@ fn quick_trim(
     let got = VideoFrames::scan(out)?;
     if got.reordered || got.times.len().abs_diff(wanted) > 1 {
         return Ok(Err(anyhow::anyhow!("the result has {} frames, not {wanted}", got.times.len())));
+    }
+    let length = |t: &[f64]| t[t.len() - 1] - t[0];
+    let (got, wanted) = (length(&got.times), length(&src.times[begin..begin + wanted]));
+    if (got - wanted).abs() > 0.1 {
+        return Ok(Err(anyhow::anyhow!("the result is {got:.2} s long, not {wanted:.2}")));
     }
     Ok(Ok(()))
 }
@@ -852,6 +864,7 @@ mod tests {
                     0,        625,        625,      256,     2605, 0xe4f1b38f, F=0x1\n";
         let v = VideoFrames::parse(text).unwrap();
         assert_eq!(v.setup, "42, 0x3e7e0dd6");
+        assert_eq!(v.timescale, 15360);
         assert_eq!(v.keys, vec![true, false, true]);
         assert!((v.times[0] - 113.0 / 15360.0).abs() < 1e-9);
         assert!(!v.reordered);
@@ -869,6 +882,11 @@ mod tests {
     /// no B-frames, two named audio tracks. `None` when ffmpeg isn't here
     /// (GitHub's build machine).
     fn test_clip(dir: &Path, encoder: Encoder) -> Option<PathBuf> {
+        // Fresh clips count time in 1/90000 s, like the recorder's segments.
+        test_clip_in(dir, encoder, "90000")
+    }
+
+    fn test_clip_in(dir: &Path, encoder: Encoder, timescale: &str) -> Option<PathBuf> {
         let clip = dir.join("source.mp4");
         let made = ffmpeg()
             .args(["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=60:duration=12"])
@@ -877,6 +895,7 @@ mod tests {
             .args(encoder.args(Quality::High, 60))
             .args(["-bsf:v", BT709_TAGS, "-c:a", "aac"])
             .args(["-metadata:s:a:0", "handler_name=System", "-metadata:s:a:1", "handler_name=Discord"])
+            .args(["-video_track_timescale", timescale])
             .arg(&clip)
             .output()
             .ok()?;
@@ -892,8 +911,15 @@ mod tests {
 
     #[test]
     fn quick_trim_keeps_every_frame() {
-        let dir = scratch("quick");
-        let Some(src) = test_clip(&dir, Encoder::X264) else {
+        // A clip as recorded, and one that was re-encoded before.
+        for timescale in ["90000", "15360"] {
+            quick_trims(timescale);
+        }
+    }
+
+    fn quick_trims(timescale: &str) {
+        let dir = scratch(&format!("quick-{timescale}"));
+        let Some(src) = test_clip_in(&dir, Encoder::X264, timescale) else {
             println!("no ffmpeg with x264 here; skipped");
             return;
         };
@@ -966,7 +992,9 @@ mod tests {
         let out = PathBuf::from(std::env::var("RAVEN_TEST_OUT").expect("RAVEN_TEST_OUT"));
         let encoder = resolve_encoder(EncoderChoice::Auto);
         let frames = VideoFrames::scan(&src).unwrap();
-        let (start, end) = (10.3, frames.times.last().unwrap() - 4.9);
+        let at = |name: &str, or: f64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+        let start = at("RAVEN_TEST_START", 10.3);
+        let end = at("RAVEN_TEST_END", frames.times.last().unwrap() - 4.9);
         let t = std::time::Instant::now();
         export(&src, &out, Some((start, end)), None, encoder, Quality::High, &|p| println!("progress {p:.2}")).unwrap();
         println!("{encoder:?}: {:.1} s for {:.1} s of clip", t.elapsed().as_secs_f64(), end - start);
@@ -976,6 +1004,8 @@ mod tests {
         assert!(got.times.len().abs_diff(want) <= 3, "the frame on screen at the start may come along");
         let check = ffmpeg().args(["-v", "error", "-i"]).arg(&out).args(["-f", "null", "-"]).output().unwrap();
         assert!(check.stderr.is_empty(), "{}", String::from_utf8_lossy(&check.stderr));
-        println!("tracks: {:?}", probe(&out).unwrap().tracks);
+        let info = probe(&out).unwrap();
+        println!("tracks: {:?}, {:.2} s", info.tracks, info.duration);
+        assert!((info.duration - (end - start)).abs() < 0.2, "{} s", info.duration);
     }
 }
