@@ -19,6 +19,8 @@ mod player;
 mod popup;
 mod proc_audio;
 mod recorder;
+#[cfg(test)]
+mod regression;
 mod shell;
 mod tray;
 mod ui;
@@ -117,7 +119,8 @@ fn main() {
     }
     shell::set_clip_sound_volume(settings.clip_sound_volume);
     let _ = std::fs::create_dir_all(&settings.clips_dir);
-    library.lock().prune_missing(&settings.clips_dir);
+    // Missing files can live on another, temporarily disconnected drive.
+    // Their metadata stays until the user explicitly removes them.
     if settings.start_with_windows {
         let _ = shell::set_autostart(true); // keep the path current if the exe moved
     }
@@ -134,6 +137,7 @@ fn main() {
     ui::apply_hotkeys(&settings);
     ui::start_hotkey_dispatch(hotkey_rx, capture.clone(), events_tx.clone());
     tray::start(events_tx.clone());
+    upload::init(events_tx.clone());
     update::start(events_tx.clone());
     medal::init(events_tx.clone());
     disk::start(events_tx.clone());

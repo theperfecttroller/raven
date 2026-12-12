@@ -280,12 +280,8 @@ impl ClipView {
         };
         // An upload started earlier may still be running, or have finished
         // while this clip was closed.
-        match upload::state(view.clip.id) {
-            Some(upload::State::Running { .. }) => view.watch_upload(window, cx),
-            Some(_) => {
-                upload::take_finished(view.clip.id);
-            }
-            None => {}
+        if upload::state(view.clip.id).is_some() {
+            view.watch_upload(window, cx);
         }
         // Arrow keys and Space work straight away.
         view.focus.focus(window, cx);
@@ -527,6 +523,13 @@ impl ClipView {
         cx.stop_propagation();
     }
 
+    fn restore_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playing = false;
+        self.stills = Some(StillWorker::new(&self.info.path, self.play_size()));
+        self.scrub_cache = Some(ScrubCache::build(&self.info.path, self.info.duration, self.info.size));
+        self.show_still(self.position, window, cx);
+    }
+
     /// Stop every ffmpeg reading the clip so the file can be replaced or deleted.
     fn release_file(&mut self) {
         self.session = None;
@@ -617,6 +620,9 @@ impl ClipView {
 
     /// Save the trim and/or track volumes, as a new clip or over the original.
     fn save_edit(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ready || self.busy.is_some() || (replace && self.clip.linked) {
+            return;
+        }
         let (start, end) = self.trim_range(cx);
         if end - start < 0.5 {
             window.push_notification(Notification::warning("Pick a trim range of at least half a second."), cx);
@@ -642,6 +648,7 @@ impl ClipView {
         self.busy = Some("Saving…".into());
         cx.notify();
         let src = self.clip.path.clone();
+        let revision = self.clip.revision;
         let id = self.clip.id;
         let library = self.library.clone();
         let quality = self.settings.quality;
@@ -657,22 +664,24 @@ impl ClipView {
             let encoder = encoder.unwrap_or_else(|| ffmpeg::resolve_encoder(encoder_choice));
             let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let dir = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let work = tempfile::Builder::new().prefix(".raven-edit-").tempdir_in(&dir)?;
+            let tmp = work.path().join("edited.mp4");
+            ffmpeg::export(&src, &tmp, range, mix.as_deref(), encoder, quality, &report)?;
+            anyhow::ensure!(ffmpeg::probe(&tmp).is_some_and(|p| p.duration > 0.0 && p.width > 0),
+                "The exported video could not be verified");
             if replace {
-                let tmp = dir.join(format!("{stem}.edit-tmp.mp4"));
-                ffmpeg::export(&src, &tmp, range, mix.as_deref(), encoder, quality, &report)?;
-                // Give the old file to the Recycle Bin rather than deleting it.
-                shell::recycle(&src)?;
-                std::fs::rename(&tmp, &src)?;
-                library.lock().refresh_clip(id)?;
+                let mut lib = library.lock();
+                let current = lib.clip(id).ok_or_else(|| anyhow::anyhow!("Clip was removed"))?;
+                anyhow::ensure!(current.revision == revision && current.path == src && current.trashed_at.is_none() && !current.linked,
+                    "The clip has changed. Save a new copy instead.");
+                let backup = replace_with_backup(&src, &tmp, || lib.refresh_clip(id))?;
+                drop(lib);
+                if let Err(e) = shell::recycle(&backup) {
+                    anyhow::bail!("Edit saved. The original is at {} ({e})", backup.display());
+                }
                 Ok::<Option<i64>, anyhow::Error>(None)
             } else {
-                let mut out = dir.join(format!("{stem} ({suffix}).mp4"));
-                let mut n = 2;
-                while out.exists() {
-                    out = dir.join(format!("{stem} ({suffix} {n}).mp4"));
-                    n += 1;
-                }
-                ffmpeg::export(&src, &out, range, mix.as_deref(), encoder, quality, &report)?;
+                let out = crate::paths::publish(&tmp, &dir, &format!("{stem} ({suffix})"))?;
                 let new_id = library.lock().add_derived(id, &out)?;
                 Ok(Some(new_id))
             }
@@ -710,7 +719,14 @@ impl ClipView {
                         cx.emit(ClipViewEvent::Open(this.clip.id));
                     }
                     Err(e) => {
-                        window.push_notification(Notification::error(format!("Saving failed: {e}")), cx);
+                        let changed = this.library.lock().clip(this.clip.id).is_some_and(|c| c.revision != this.clip.revision);
+                        if changed {
+                            cx.emit(ClipViewEvent::Open(this.clip.id));
+                            window.push_notification(Notification::warning(e.to_string()), cx);
+                        } else {
+                            this.restore_preview(window, cx);
+                            window.push_notification(Notification::error(format!("Saving failed: {e}")), cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -733,17 +749,26 @@ impl ClipView {
         let id = self.clip.id;
         self.upload_poll = Some(cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(200)).await;
-            let finished = upload::take_finished(id);
             let more = this.update_in(cx, |this, window, cx| {
-                match finished {
-                    None => return true,
+                // Only a live clip view can consume a completed result.
+                match upload::take_finished(id) {
+                    None => return upload::state(id).is_some(),
                     Some(upload::State::Done(up)) => {
+                        let row = this.library.lock().clip(id);
+                        if row.as_ref().and_then(|c| c.upload.as_ref()).is_none_or(|u| u.url != up.url)
+                            || row.as_ref().is_none_or(|c| c.revision != this.clip.revision) {
+                            cx.emit(ClipViewEvent::Open(id));
+                            return false;
+                        }
                         cx.write_to_clipboard(ClipboardItem::new_string(up.url.clone()));
                         this.clip.upload = Some(up);
                         window.push_notification(Notification::success("Uploaded. The link is copied."), cx);
                         cx.emit(ClipViewEvent::Changed);
                     }
                     Some(upload::State::Failed(msg)) => {
+                        if let Some(row) = this.library.lock().clip(id) {
+                            this.clip.earlier_uploads = row.earlier_uploads;
+                        }
                         window.push_notification(Notification::error(format!("Upload failed: {msg}")), cx);
                     }
                     Some(_) => window.push_notification(Notification::info("Upload cancelled"), cx),
@@ -759,19 +784,26 @@ impl ClipView {
         }));
     }
 
-    fn delete_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(up) = self.clip.upload.clone() else { return };
+    fn delete_upload(&mut self, up: crate::library::Upload, window: &mut Window, cx: &mut Context<Self>) {
+        let library = self.library.clone();
+        let id = self.clip.id;
+        let url = up.url.clone();
         self.deleting_upload = true;
         cx.notify();
-        let job = cx.background_executor().spawn(async move { upload::delete(&up) });
+        let job = cx.background_executor().spawn(async move {
+            upload::delete(&up)?;
+            library.lock().update_upload(id, &up.url, None)
+        });
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.deleting_upload = false;
                 match result {
                     Ok(()) => {
-                        let _ = this.library.lock().set_upload(this.clip.id, None);
-                        this.clip.upload = None;
+                        if this.clip.upload.as_ref().is_some_and(|u| u.url == url) {
+                            this.clip.upload = None;
+                        }
+                        this.clip.earlier_uploads.retain(|u| u.url != url);
                         window.push_notification(Notification::success("Upload deleted. The link no longer works."), cx);
                         cx.emit(ClipViewEvent::Changed);
                     }
@@ -790,7 +822,13 @@ impl ClipView {
         cx.notify();
         let job = cx.background_executor().spawn({
             let up = up.clone();
-            async move { upload::set_kept(&up, keep) }
+            let library = self.library.clone();
+            let id = self.clip.id;
+            async move {
+                let expiry = upload::set_kept(&up, keep)?;
+                library.lock().update_upload(id, &up.url, Some(expiry))?;
+                Ok::<_, anyhow::Error>(expiry)
+            }
         });
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
@@ -799,7 +837,6 @@ impl ClipView {
                 match result {
                     Ok(expires_at) => {
                         let up = crate::library::Upload { expires_at, ..up };
-                        let _ = this.library.lock().set_upload(this.clip.id, Some(&up));
                         this.clip.upload = Some(up);
                         let msg = if keep {
                             "This link will stay up for good."
@@ -823,6 +860,18 @@ impl ClipView {
         let col = v_flex()
             .gap_1()
             .child(div().text_xs().font_semibold().text_color(theme.muted_foreground).child("SHARE"));
+
+        let col = col.children(self.clip.earlier_uploads.iter().enumerate().map(|(i, up)| {
+            let up = up.clone();
+            let url = up.url.clone();
+            h_flex().gap_1()
+                .child(muted(format!("Earlier version · {}", up.id)))
+                .child(button(("earlier-open", i)).label("Open").ghost().xsmall()
+                    .on_click(move |_, _, _| shell::open_url(&url)))
+                .child(button(("earlier-delete", i)).label("Delete upload").ghost().xsmall()
+                    .disabled(self.deleting_upload || self.keeping_upload)
+                    .on_click(cx.listener(move |this, _, window, cx| this.delete_upload(up.clone(), window, cx))))
+        }));
 
         if let Some(upload::State::Running { sent, total }) = upload::state(self.clip.id) {
             let frac = if total > 0 { (sent as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
@@ -891,8 +940,12 @@ impl ClipView {
                                 .label(if self.deleting_upload { "Deleting…" } else { "Delete upload" })
                                 .ghost()
                                 .small()
-                                .disabled(self.deleting_upload)
-                                .on_click(cx.listener(|this, _, window, cx| this.delete_upload(window, cx))),
+                                .disabled(self.deleting_upload || self.keeping_upload)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(up) = this.clip.upload.clone() {
+                                        this.delete_upload(up, window, cx);
+                                    }
+                                })),
                         ),
                 )
                 .child(
@@ -910,7 +963,7 @@ impl ClipView {
                                 .when(!up.kept(), |b| b.icon(IconName::Star))
                                 .ghost()
                                 .xsmall()
-                                .disabled(self.keeping_upload)
+                                .disabled(self.keeping_upload || self.deleting_upload)
                                 .tooltip(if up.kept() {
                                     "Let the link expire again, 7 days from now"
                                 } else {
@@ -928,7 +981,7 @@ impl ClipView {
         let configured = !self.settings.upload_server.trim().is_empty() && !self.settings.upload_key.trim().is_empty();
         col.child(
             button("upload")
-                .label("Upload and copy link")
+                .label(if self.clip.earlier_uploads.is_empty() { "Upload and copy link" } else { "Upload edited version" })
                 .icon(IconName::ArrowUp)
                 .outline()
                 .small()
@@ -1056,7 +1109,7 @@ impl ClipView {
                                     .label("Save as new clip")
                                     .outline()
                                     .small()
-                                    .disabled(self.busy.is_some())
+                                    .disabled(self.busy.is_some() || !self.ready)
                                     .tooltip("Save the trim and audio volumes as a separate clip")
                                     .on_click(cx.listener(|this, _, window, cx| this.save_edit(false, window, cx))),
                             )
@@ -1065,8 +1118,9 @@ impl ClipView {
                                     .label("Replace original")
                                     .primary()
                                     .small()
-                                    .disabled(self.busy.is_some())
-                                    .tooltip("Save the trim and audio volumes over this clip (the old file goes to the Recycle Bin)")
+                                    .disabled(self.clip.linked || self.busy.is_some() || !self.ready)
+                                    .tooltip(if self.clip.linked { "Use Save as new clip to preserve the Medal original" }
+                                        else { "Save over this clip and recycle the original" })
                                     .on_click(cx.listener(|this, _, window, cx| this.save_edit(true, window, cx))),
                             ),
                     ),
@@ -1268,6 +1322,8 @@ impl ClipView {
             .child(
                 div().text_xs().text_color(theme.muted_foreground).child(if clip.is_kept() {
                     "Auto-cleanup will keep this clip (favorite or in an album)."
+                } else if clip.linked {
+                    "Linked from Medal. Removing this entry leaves the original file in place."
                 } else {
                     "Auto-cleanup may delete this clip when the library is full. Favorite it or add it to an album to keep it."
                 }),
@@ -1283,14 +1339,17 @@ impl ClipView {
                     .child(button("open-ext").label("Open in default player").icon(IconName::ExternalLink).ghost().small().on_click(
                         cx.listener(|this, _, _, _| shell::open_default(&this.clip.path)),
                     ))
-                    .child(button("delete").label("Delete clip").icon(Icon::empty().path(crate::TRASH_ICON)).ghost().small().on_click(cx.listener(
+                    .child(button("delete").label(if clip.linked { "Remove from Raven" } else { "Delete clip" }).icon(Icon::empty().path(crate::TRASH_ICON)).ghost().small().on_click(cx.listener(
                         |this, _, window, cx| {
                             this.release_file();
                             let trash = crate::paths::trash_dir(&this.settings.clips_dir);
                             let result = this.library.lock().trash_clips(&[this.clip.id], &trash);
                             match result {
                                 Ok(_) => cx.emit(ClipViewEvent::Deleted(this.clip.id)),
-                                Err(e) => window.push_notification(Notification::error(e.to_string()), cx),
+                                Err(e) => {
+                                    this.restore_preview(window, cx);
+                                    window.push_notification(Notification::error(e.to_string()), cx);
+                                }
                             }
                         },
                     ))),
@@ -1357,6 +1416,51 @@ impl Render for ClipView {
 impl Drop for ClipView {
     fn drop(&mut self) {
         self.release_file();
+    }
+}
+
+/// Back up beside the source before replacing it with a same-volume rename.
+fn replace_with_backup(
+    src: &std::path::Path,
+    edited: &std::path::Path,
+    commit: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<std::path::PathBuf> {
+    let dir = src.parent().ok_or_else(|| anyhow::anyhow!("Missing clip folder"))?;
+    let backup = tempfile::Builder::new().prefix("Raven original-").suffix(".mp4").tempfile_in(dir)?.into_temp_path();
+    std::fs::copy(src, &backup)?;
+    let backup = backup.keep()?;
+    if let Err(e) = std::fs::rename(edited, src) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(e.into());
+    }
+    if let Err(e) = commit() {
+        if let Err(restore) = std::fs::rename(&backup, src) {
+            anyhow::bail!("Couldn't update the library ({e}) or restore the original ({restore}). Backup: {}", backup.display());
+        }
+        return Err(e);
+    }
+    Ok(backup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_with_backup;
+
+    #[test]
+    fn failed_replacement_keeps_the_original() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("one.mp4");
+        let edited = root.path().join("edited.mp4");
+        std::fs::write(&path, b"original").unwrap();
+        assert!(replace_with_backup(&path, &edited, || Ok(())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::write(&edited, b"edit").unwrap();
+        assert!(replace_with_backup(&path, &edited, || anyhow::bail!("DB error")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::write(&edited, b"edited").unwrap();
+        let backup = replace_with_backup(&path, &edited, || Ok(())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original");
     }
 }
 

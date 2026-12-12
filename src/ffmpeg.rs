@@ -429,17 +429,45 @@ pub struct ClipTrack {
     pub late: bool,
 }
 
+// Keep AAC packets close to their video frames. Large MPEG-TS payloads
+// otherwise hold audio past the point where the concat demuxer stops reading.
+pub const SEGMENT_OPTIONS: &str = "flush_packets=1:pes_payload_size=0";
+pub const SEGMENT_TIMES: &str = "segments.csv";
+
+/// The segment muxer knows the exact cut times. Using container durations
+/// instead accumulates a small audio overlap at every join.
+fn segment_lengths(dir: &Path) -> std::collections::HashMap<String, f64> {
+    let csv = std::fs::read_to_string(dir.join(SEGMENT_TIMES)).unwrap_or_default();
+    csv.lines().filter_map(|line| {
+        let mut fields = line.split(',');
+        let name = fields.next()?;
+        let start: f64 = fields.next()?.parse().ok()?;
+        let end: f64 = fields.next()?.parse().ok()?;
+        (end.is_finite() && start.is_finite() && end > start).then(|| (name.to_owned(), end - start))
+    }).collect()
+}
+
 /// Join replay-buffer segments into a clip, up to `outpoint` (seconds into
 /// the last segment). Tracks marked late are moved `late_by` earlier to line
 /// up with the video. (The buffer keeps them late rather than recording the
 /// video late: ffmpeg pauses a live source that runs ahead of the others,
 /// which made the screen capture drop frames.)
-pub fn concat_segments(segments: &[PathBuf], out: &Path, tracks: &[ClipTrack], outpoint: Option<f64>, late_by: Duration) -> Result<()> {
-    let list = |outpoint: Option<f64>| {
+pub fn concat_segments(
+    segments: &[PathBuf], out: &Path, tracks: &[ClipTrack], video_count: usize,
+    outpoint: Option<f64>, late_outpoint: Option<f64>, late_by: Duration,
+) -> Result<()> {
+    let dir = segments.first().and_then(|s| s.parent()).context("No segments to join")?;
+    let lengths = segment_lengths(dir);
+    let list = |segments: &[PathBuf], outpoint: Option<f64>| {
         let mut list = String::new();
-        for s in segments {
+        for (i, s) in segments.iter().enumerate() {
             let p = s.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
             list.push_str(&format!("file '{p}'\n"));
+            if i + 1 < segments.len() {
+                if let Some(len) = s.file_name().and_then(|n| n.to_str()).and_then(|n| lengths.get(n)) {
+                    list.push_str(&format!("duration {len:.6}\n"));
+                }
+            }
         }
         if let Some(t) = outpoint {
             list.push_str(&format!("outpoint {t:.3}\n"));
@@ -450,13 +478,13 @@ pub fn concat_segments(segments: &[PathBuf], out: &Path, tracks: &[ClipTrack], o
     let d = late_by.as_secs_f64();
     let list_path = out.with_extension("txt");
     let late_path = out.with_extension("late.txt");
-    std::fs::write(&list_path, list(outpoint))?;
+    std::fs::write(&list_path, list(&segments[..video_count], outpoint))?;
     let mut c = ffmpeg();
     c.args(["-loglevel", "error"]);
     if shift {
         // The video and microphone go `d` later; the late tracks' list runs
         // `d` longer, to the same moment.
-        std::fs::write(&late_path, list(outpoint.map(|t| t + d)))?;
+        std::fs::write(&late_path, list(segments, late_outpoint))?;
         c.args(["-itsoffset", &format!("{d:.3}")]);
     }
     c.args(["-f", "concat", "-safe", "0", "-i"]).arg(&list_path);
@@ -487,6 +515,25 @@ pub fn concat_segments(segments: &[PathBuf], out: &Path, tracks: &[ClipTrack], o
         bail!("ffmpeg concat failed: {}", String::from_utf8_lossy(&output.stderr));
     }
     Ok(())
+}
+
+/// Seek on the joined, indexed MP4. Input seeking keeps the prerequisite
+/// keyframe in the edit list while starting playback at the requested time.
+pub fn limit_replay(joined: &Path, secs: u32) -> Result<PathBuf> {
+    let info = probe(joined).filter(|p| p.duration > 0.0 && p.width > 0)
+        .context("No video in replay buffer")?;
+    let skip = info.duration - secs as f64;
+    if skip <= 0.05 {
+        return Ok(joined.to_owned());
+    }
+    let trimmed = joined.with_file_name("limited.mp4");
+    let result = ffmpeg().args(["-v", "error", "-ss", &format!("{skip:.3}"), "-i"]).arg(joined)
+        .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"]).arg(&trimmed).output()?;
+    if result.status.success() && probe(&trimmed).is_some_and(|p| p.width > 0 && (p.duration - secs as f64).abs() < 0.15) {
+        return Ok(trimmed);
+    }
+    paths::log("Could not trim replay lead-in. Preserving the longer recording.");
+    Ok(joined.to_owned())
 }
 
 /// A copy of a clip for sharing on the web: browsers and Discord only play an
@@ -793,7 +840,7 @@ fn quick_trim(
             return Ok(Err(anyhow::anyhow!("the re-encoded start has {kept} frames, expected about {}", key - first)));
         }
         begin = key - kept;
-        entries.push_str(&concat_entry(&head));
+        entries.push_str(&concat_entry(&std::path::absolute(&head)?));
     }
     // The audio starts with the first frame, so they stay in sync.
     let video_start = src.times[begin];
@@ -806,7 +853,7 @@ fn quick_trim(
         .args(["-ss", &format!("{:.6}", key_at - half), "-to", &format!("{:.6}", end - half)])
         .args(["-map", "0:v:0", "-an", "-c", "copy", "-video_track_timescale", &timescale])
         .arg(&tail))?;
-    entries.push_str(&concat_entry(&tail));
+    entries.push_str(&concat_entry(&std::path::absolute(&tail)?));
     std::fs::write(&list, entries)?;
     progress(0.7);
 
@@ -920,6 +967,8 @@ mod tests {
     fn quick_trims(timescale: &str) {
         let dir = scratch(&format!("quick-{timescale}"));
         let Some(src) = test_clip_in(&dir, Encoder::X264, timescale) else {
+            assert!(std::env::var_os("RAVEN_REQUIRE_FFMPEG").is_none() && !available(),
+                "FFmpeg x264 fixture creation failed");
             println!("no ffmpeg with x264 here; skipped");
             return;
         };
@@ -958,6 +1007,8 @@ mod tests {
     fn falls_back_to_a_full_re_encode() {
         let dir = scratch("full");
         let Some(src) = test_clip(&dir, Encoder::X264) else {
+            assert!(std::env::var_os("RAVEN_REQUIRE_FFMPEG").is_none() && !available(),
+                "FFmpeg x264 fixture creation failed");
             println!("no ffmpeg with x264 here; skipped");
             return;
         };

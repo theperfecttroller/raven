@@ -33,6 +33,9 @@ pub fn recycle_many(paths: &[&Path]) -> Result<()> {
         ..Default::default()
     };
     let rc = unsafe { SHFileOperationW(&mut op) };
+    if op.fAnyOperationsAborted.as_bool() {
+        bail!("Moving the original to the Recycle Bin was cancelled");
+    }
     if rc != 0 {
         bail!("Couldn't move the file to the Recycle Bin (code {rc})");
     }
@@ -601,20 +604,17 @@ fn sound_output_report() -> String {
 /// clips (only files Raven saved, never anything else in the folder) and
 /// any folders that leaves empty under `clips_dir`.
 ///
-/// After Raven exits, a hidden PowerShell deletes Raven's data folder
-/// (settings, library, thumbnails, log), the replay buffer and trash in
-/// `clips_dir`, and `raven.exe` plus the ffmpeg files next to it. Folders are
-/// only removed once empty, so nothing else in them is touched.
-pub fn uninstall(clips_dir: &Path, clip_files: Option<&[std::path::PathBuf]>) -> Result<()> {
+/// Only recorded files are removed. Shared folders are never removed recursively.
+pub fn uninstall(clips_dir: &Path, clip_files: &[std::path::PathBuf], delete_clips: bool) -> Result<()> {
     let _ = set_autostart(false);
     // The clips folder itself goes only if the clips are being deleted and it
     // isn't one of Windows' own folders (someone may have picked Videos).
     let special = [dirs::home_dir(), dirs::video_dir(), dirs::desktop_dir(), dirs::document_dir(), dirs::download_dir(), dirs::picture_dir()];
-    let remove_clips_dir = clip_files.is_some()
+    let remove_clips_dir = delete_clips
         && clips_dir.components().count() > 2
         && !special.iter().flatten().any(|s| s == clips_dir);
-    if let Some(files) = clip_files {
-        for f in files {
+    {
+        for f in clip_files {
             let _ = std::fs::remove_file(f);
             // Remove the game folder (and so on up) once it's empty.
             let mut dir = f.parent();
@@ -632,27 +632,30 @@ pub fn uninstall(clips_dir: &Path, clip_files: Option<&[std::path::PathBuf]>) ->
     let exe_dir = crate::paths::exe_dir();
     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
     let mut files = vec![exe.clone()];
-    for name in ["ffmpeg.exe", "ffprobe.exe"] {
-        files.push(exe_dir.join(name));
-        files.push(exe_dir.join("bin").join(name));
+    let data = crate::paths::data_dir();
+    for name in ["library.db", "library.db-shm", "library.db-wal", "library.db-journal", "settings.json",
+                 "settings.json.tmp", "settings.broken.json", "clip-sound.wav", "raven.log", "raven.log.old",
+                 "update-failed-version.txt"] {
+        files.push(data.join(name));
     }
-    // The power-saving GPU choice Raven may have made for its ffmpeg.
-    forget_gpu_preference(&exe_dir.join("ffmpeg.exe"));
-    forget_gpu_preference(&exe_dir.join("bin").join("ffmpeg.exe"));
+    if !crate::update::is_source_build() && exe_dir.join("licenses/FFMPEG-NOTICE.txt").is_file()
+        && std::fs::read_to_string(exe_dir.join("README.txt")).is_ok_and(|s| s.contains("Keep raven.exe and the bin folder together.")) {
+        let tool = exe_dir.join("bin/ffmpeg.exe");
+        forget_gpu_preference(&tool);
+        files.push(tool);
+    }
     let script = format!(
         "Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue\n\
          Start-Sleep -Milliseconds 500\n\
-         Remove-Item -LiteralPath {data} -Recurse -Force -ErrorAction SilentlyContinue\n\
-         Remove-Item -LiteralPath {buffer} -Recurse -Force -ErrorAction SilentlyContinue\n\
-         Remove-Item -LiteralPath {trash} -Recurse -Force -ErrorAction SilentlyContinue\n\
          foreach ($f in @({files})) {{ Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }}\n\
          foreach ($d in @({dirs})) {{ if ((Test-Path -LiteralPath $d) -and -not (Get-ChildItem -LiteralPath $d -Force)) {{ Remove-Item -LiteralPath $d -Force }} }}\n",
         pid = std::process::id(),
-        data = q(&crate::paths::data_dir()),
-        buffer = q(&crate::paths::buffer_dir(clips_dir)),
-        trash = q(&crate::paths::trash_dir(clips_dir)),
         files = files.iter().map(|f| q(f)).collect::<Vec<_>>().join(","),
         dirs = [
+            Some(data.join("thumbs")),
+            Some(data),
+            Some(crate::paths::buffer_dir(clips_dir)),
+            Some(crate::paths::trash_dir(clips_dir)),
             Some(exe_dir.join("bin")),
             (exe_dir.components().count() > 2 && !special.iter().flatten().any(|s| *s == exe_dir)).then(|| exe_dir.clone()),
             remove_clips_dir.then(|| clips_dir.to_path_buf()),

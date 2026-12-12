@@ -103,9 +103,59 @@ pub enum RecStatus {
     Paused,
 }
 
+// The marker is exclusively open until both FFmpeg and all saves finish.
+// After an abrupt exit, only Raven's numbered segments in a marked buffer
+// may be reclaimed. Never sweep other files under a shared .buffer folder.
+const BUFFER_MARKER: &str = ".raven-replay-v1";
+
+struct ReplayBuffer {
+    _marker: std::fs::File,
+    dir: tempfile::TempDir,
+    sources: Vec<Arc<Source>>,
+}
+
+impl ReplayBuffer {
+    fn new(root: &Path) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::create_dir_all(root)?;
+        let dir = tempfile::Builder::new().prefix("raven-").tempdir_in(root)?;
+        let marker = std::fs::OpenOptions::new().write(true).create_new(true)
+            .share_mode(0).open(dir.path().join(BUFFER_MARKER))?;
+        Ok(Self { _marker: marker, dir, sources: Vec::new() })
+    }
+}
+
+fn reclaim_buffers(root: &Path) {
+    let Ok(dirs) = std::fs::read_dir(root) else { return };
+    for d in dirs.flatten() {
+        if !d.file_name().to_string_lossy().starts_with("raven-") || !d.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let marker = d.path().join(BUFFER_MARKER);
+        let Ok(lock) = std::fs::File::open(&marker) else { continue };
+        let Ok(files) = std::fs::read_dir(d.path()) else { continue };
+        let mut failed = false;
+        for file in files.flatten() {
+            let name = file.file_name();
+            let Some(n) = name.to_str().and_then(|s| s.strip_prefix("seg_")).and_then(|s| s.strip_suffix(".ts")) else { continue };
+            if n.len() >= 3 && n.bytes().all(|b| b.is_ascii_digit()) && std::fs::remove_file(file.path()).is_err() {
+                failed = true;
+            }
+        }
+        drop(lock);
+        if !failed {
+            let _ = std::fs::remove_file(d.path().join(ffmpeg::SEGMENT_TIMES));
+            let _ = std::fs::remove_file(marker);
+            let _ = std::fs::remove_dir(d.path());
+        }
+    }
+}
+
 struct MonitorRecorder {
     monitor: Monitor,
-    dir: PathBuf,
+    // A save holds the exact generation it saw at the hotkey, across restarts.
+    buffer: Arc<Mutex<Option<Arc<ReplayBuffer>>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<RecStatus>>,
 }
@@ -120,7 +170,6 @@ struct Inner {
     settings: Settings,
     monitors: Vec<Monitor>,
     recorders: Vec<MonitorRecorder>,
-    sources: Vec<Arc<Source>>,
     /// How late the per-app audio tracks run (see `app_audio`); the video
     /// and microphone are shifted by as much to stay in sync.
     delay: Duration,
@@ -147,7 +196,6 @@ impl Capture {
                 settings: Settings::default(),
                 monitors: Vec::new(),
                 recorders: Vec::new(),
-                sources: Vec::new(),
                 delay: Duration::ZERO,
                 encoder: None,
                 paused: false,
@@ -206,7 +254,6 @@ impl Capture {
         let applied = {
             let mut inner = self.inner.lock();
             inner.recorders.clear(); // stops old ffmpeg processes
-            inner.sources.clear();
             inner.applied += 1;
             inner.settings = settings.clone();
             inner.monitors = monitors.clone();
@@ -218,6 +265,7 @@ impl Capture {
         };
         let this = self.clone();
         std::thread::spawn(move || {
+            reclaim_buffers(&paths::buffer_dir(&settings.clips_dir));
             let encoder = ffmpeg::resolve_encoder(settings.encoder);
             let mut sources = Vec::new();
             let mut delay = Duration::ZERO;
@@ -245,31 +293,29 @@ impl Capture {
                 return; // superseded by a newer apply()
             }
             inner.encoder = Some(encoder);
-            inner.sources = sources.clone();
             inner.delay = delay;
             for m in &monitors {
                 let enabled = settings.monitor(&m.device_name).map(|s| s.enabled).unwrap_or(true);
                 if !enabled {
                     continue;
                 }
-                let dir = paths::buffer_dir(&settings.clips_dir)
-                    .join(m.device_name.trim_start_matches(r"\\.\"));
-                let rec = MonitorRecorder {
+                let mut rec = MonitorRecorder {
                     monitor: m.clone(),
-                    dir: dir.clone(),
+                    buffer: Default::default(),
+                    thread: None,
                     stop: Arc::new(AtomicBool::new(false)),
                     status: Arc::new(Mutex::new(RecStatus::Starting)),
                 };
-                spawn_recorder_thread(
+                rec.thread = Some(spawn_recorder_thread(
                     m.clone(),
-                    dir,
+                    rec.buffer.clone(),
                     settings.clone(),
                     encoder,
                     sources.clone(),
                     rec.stop.clone(),
                     rec.status.clone(),
                     this.events.clone(),
-                );
+                ));
                 inner.recorders.push(rec);
             }
             drop(inner);
@@ -279,8 +325,17 @@ impl Capture {
 
     pub fn stop_all(&self) {
         let mut inner = self.inner.lock();
-        inner.recorders.clear();
-        inner.sources.clear();
+        inner.applied += 1;
+        let mut recorders = std::mem::take(&mut inner.recorders);
+        drop(inner);
+        for r in &recorders {
+            r.stop.store(true, Ordering::SeqCst);
+        }
+        for r in &mut recorders {
+            if let Some(thread) = r.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 
     /// Save the last seconds of a screen (or of all of them) as a clip (async).
@@ -291,13 +346,13 @@ impl Capture {
         };
         let pressed = SystemTime::now();
         let now = Instant::now();
-        let (jobs, settings, secs, tracks, delay) = {
+        let (jobs, settings, secs, delay) = {
             let mut inner = self.inner.lock();
-            let recs: Vec<(PathBuf, Monitor)> = inner
+            let recs: Vec<_> = inner
                 .recorders
                 .iter()
                 .filter(|r| only.is_none_or(|d| r.monitor.device_name == d))
-                .map(|r| (r.dir.clone(), r.monitor.clone()))
+                .filter_map(|r| Some((r.buffer.lock().clone()?, r.monitor.clone())))
                 .collect();
             if recs.is_empty() {
                 let msg = match only {
@@ -313,7 +368,7 @@ impl Capture {
                 return;
             }
             // Ignore a second press on the same screen within the cooldown.
-            let recs: Vec<(PathBuf, Monitor)> = recs
+            let recs: Vec<_> = recs
                 .into_iter()
                 .filter(|(_, m)| inner.last_clip.get(&m.device_name).is_none_or(|t| now.duration_since(*t) >= CLIP_COOLDOWN))
                 .collect();
@@ -324,9 +379,7 @@ impl Capture {
                 inner.last_clip.insert(m.device_name.clone(), now);
             }
             let secs = inner.settings.secs_for(target);
-            let window = Duration::from_secs(secs as u64 + 2) + inner.delay;
-            let tracks = clip_tracks(&inner.sources, window, !inner.delay.is_zero());
-            (recs, inner.settings.clone(), secs, tracks, inner.delay)
+            (recs, inner.settings.clone(), secs, inner.delay)
         };
         if settings.sound_on_clip {
             shell::play_clip_sound();
@@ -336,7 +389,6 @@ impl Capture {
             let library = self.library.clone();
             let events = self.events.clone();
             let settings = settings.clone();
-            let tracks = tracks.clone();
             // A placeholder card shows in the library until this clip is in.
             static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
             let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
@@ -353,7 +405,9 @@ impl Capture {
                 let settle = Settle(events.clone(), key);
                 // Let the current segment pick up the moment the key was pressed.
                 std::thread::sleep(Duration::from_millis(600) + delay);
-                match build_clip(&dir, &settings, secs, &tracks, &app, &monitor, &library, pressed, delay) {
+                // The app mixer has now emitted the samples just before the press.
+                let tracks = clip_tracks(&dir.sources, pressed, Duration::from_secs(secs as u64), delay);
+                match build_clip(dir.dir.path(), &settings, secs, &tracks, &app, &monitor, &library, pressed, delay) {
                     Ok(id) => {
                         if settings.popup_on_clip {
                             let clip = library.lock().clip(id);
@@ -363,8 +417,11 @@ impl Capture {
                         let _ = events.send(AppEvent::ClipSaved(id));
                         drop(settle);
                         if settings.auto_cleanup {
-                            let removed = library.lock().cleanup(settings.max_library_gb);
-                            if removed > 0 {
+                            let cleanup = library.lock().cleanup(settings.max_library_gb);
+                            if cleanup.over_limit > 0 {
+                                let _ = events.send(AppEvent::OverLimit(cleanup.over_limit));
+                            }
+                            if cleanup.removed > 0 {
                                 let _ = events.send(AppEvent::LibraryChanged);
                             }
                         }
@@ -387,8 +444,11 @@ impl Capture {
 /// made a sound during it. Apps inside System are named "System · Chrome",
 /// and System itself "System · Other" next to them. With per-app audio
 /// (`late`), all but the microphone were recorded late.
-fn clip_tracks(sources: &[Arc<Source>], window: Duration, late: bool) -> Vec<ffmpeg::ClipTrack> {
-    let heard = |s: &Source| s.heard_within(window);
+fn clip_tracks(sources: &[Arc<Source>], pressed: SystemTime, window: Duration, delay: Duration) -> Vec<ffmpeg::ClipTrack> {
+    let late = !delay.is_zero();
+    // Leave room for the final audio packet and the mixer's polling interval.
+    let slop = Duration::from_millis(50);
+    let heard = |s: &Source| s.heard_between(pressed + delay + slop, window + slop * 2);
     let split = sources.iter().any(|s| s.kind == SourceKind::SystemApp && heard(s));
     sources
         .iter()
@@ -420,7 +480,7 @@ fn sanitize(name: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_clip(
+pub(crate) fn build_clip(
     dir: &Path,
     settings: &Settings,
     secs: u32,
@@ -431,7 +491,7 @@ fn build_clip(
     pressed: SystemTime,
     delay: Duration,
 ) -> Result<i64> {
-    let mut segs: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir)?
+    let mut segs: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(std::path::absolute(dir)?)?
         .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().map(|x| x == "ts").unwrap_or(false))
         .filter_map(|e| {
@@ -452,63 +512,59 @@ fn build_clip(
     // "now" in its content; everything recorded after the press is trimmed
     // from the end, dropping whole segments that started after it. (The
     // per-app tracks run `delay` late; the join lines them up.)
-    let mut outpoint = None;
-    let newest = segs.last().map(|(_, p)| p.clone()).unwrap_or_default();
-    // Probe before reading the write time, so the time covers all it saw.
-    let first_probe = ffmpeg::probe(&newest);
-    let written = std::fs::metadata(&newest).and_then(|m| m.modified());
-    if let (Some(first_probe), Ok(written)) = (first_probe, written) {
-        if let Ok(after) = written.duration_since(pressed) {
-            let mut tail = after.as_secs_f64();
-            let mut probe = Some(first_probe);
-            while let Some((_, last)) = segs.last() {
-                let Some(p) = probe.take().or_else(|| ffmpeg::probe(last)) else { break };
-                let keep = p.duration - tail;
-                if keep > 0.1 || segs.len() == 1 {
-                    outpoint = (tail > 0.0).then_some(p.start + keep.max(0.1));
-                    break;
-                }
-                tail -= p.duration;
-                segs.pop(); // started after the press
+    let newest = &segs.last().unwrap().1;
+    let first_probe = ffmpeg::probe(newest);
+    let tail = std::fs::metadata(newest)?.modified()?.duration_since(pressed).unwrap_or_default();
+    // The last audio samples can be in a different segment from the last frame.
+    let cutoff = |mut excess: f64| {
+        let mut end = segs.len();
+        let mut probe = first_probe.clone();
+        while excess > 0.0 {
+            let Some(p) = probe.take().or_else(|| ffmpeg::probe(&segs[end - 1].1)) else { break };
+            let keep = p.duration - excess;
+            if keep > 0.001 || end == 1 {
+                return (end, Some(p.start + keep.max(0.001)));
             }
+            excess -= p.duration;
+            end -= 1;
         }
-    }
-
-    let want = (secs.div_ceil(SEGMENT_SECS) + 1) as usize;
-    let take: Vec<PathBuf> = segs.iter().rev().take(want).rev().map(|(_, p)| p.clone()).collect();
-
-    let now = chrono::Local::now();
-    let app_dir = settings.clips_dir.join(sanitize(app));
+        (end, None)
+    };
+    let (end, outpoint) = cutoff(tail.as_secs_f64());
+    let (late_end, late_outpoint) = if delay.is_zero() {
+        (end, outpoint)
+    } else {
+        match cutoff(tail.saturating_sub(delay).as_secs_f64()) {
+            (n, _) if n < end => (end, None),
+            result => result,
+        }
+    };
+    let start = end.saturating_sub((secs.div_ceil(SEGMENT_SECS) + 1) as usize);
+    let take: Vec<PathBuf> = segs[start..late_end].iter().map(|(_, p)| p.clone()).collect();
+    let app_dir = std::path::absolute(settings.clips_dir.join(sanitize(app)))?;
     std::fs::create_dir_all(&app_dir)?;
-    let base = format!("{} {}", sanitize(app), now.format("%Y-%m-%d %H-%M-%S"));
-    let mut out = app_dir.join(format!("{base}.mp4"));
-    let mut n = 2;
-    while out.exists() {
-        out = app_dir.join(format!("{base} ({n}).mp4"));
-        n += 1;
-    }
-    paths::log(format!(
-        "clip {}: {} segments, outpoint {:?}, tracks {:?}",
-        out.display(),
-        take.len(),
-        outpoint,
-        tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()
-    ));
-    ffmpeg::concat_segments(&take, &out, tracks, outpoint, delay)?;
+    let work = tempfile::Builder::new().prefix(".raven-save-").tempdir_in(&app_dir)?;
+    let joined = work.path().join("joined.mp4");
+    ffmpeg::concat_segments(&take, &joined, tracks, end - start, outpoint, late_outpoint, delay)?;
+    let ready = ffmpeg::limit_replay(&joined, secs)?;
+    let base = format!("{} {}", sanitize(app), chrono::DateTime::<chrono::Local>::from(pressed).format("%Y-%m-%d %H-%M-%S"));
+    let out = paths::publish(&ready, &app_dir, &base)
+        .map_err(|e| anyhow::anyhow!("Couldn't publish recording in {}: {e}", app_dir.display()))?;
+    paths::log(format!("clip {}: {} segments, outpoint {:?}", out.display(), end - start, outpoint));
     library.lock().add_clip(&out, app, &monitor.friendly_name)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_recorder_thread(
     monitor: Monitor,
-    dir: PathBuf,
+    buffer: Arc<Mutex<Option<Arc<ReplayBuffer>>>>,
     settings: Settings,
     encoder: Encoder,
     sources: Vec<Arc<Source>>,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<RecStatus>>,
     events: Sender<AppEvent>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name(format!("raven-rec-{}", monitor.output))
         .spawn(move || {
@@ -524,14 +580,16 @@ fn spawn_recorder_thread(
                 ffmpeg::Capture::Duplication
             };
             while !stop.load(Ordering::SeqCst) {
-                let _ = std::fs::create_dir_all(&dir);
-                if let Ok(rd) = std::fs::read_dir(&dir) {
-                    for e in rd.flatten() {
-                        if e.path().extension().map(|x| x == "ts").unwrap_or(false) {
-                            let _ = std::fs::remove_file(e.path());
-                        }
+                let root = paths::buffer_dir(&settings.clips_dir);
+                let mut replay = match ReplayBuffer::new(&root) {
+                    Ok(buffer) => buffer,
+                    Err(e) => {
+                        *status.lock() = RecStatus::Error(format!("Couldn't create the replay buffer: {e}"));
+                        let _ = events.send(AppEvent::StatusChanged);
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
                     }
-                }
+                };
                 let tag = monitor.device_name.trim_start_matches(r"\\.\").to_string();
                 let feeds: Vec<(PipeFeed, Arc<Source>)> = sources
                     .iter()
@@ -567,14 +625,16 @@ fn spawn_recorder_thread(
                 cmd.args([
                     // Write each packet straight away, so a segment's write
                     // time tells build_clip how far it has got.
-                    "-segment_format_options", "flush_packets=1",
+                    "-segment_format_options", ffmpeg::SEGMENT_OPTIONS,
+                    "-segment_list_size", &(wrap - 1).to_string(),
                     "-f", "segment",
                     "-segment_time", &SEGMENT_SECS.to_string(),
                     "-segment_format", "mpegts",
                     "-segment_wrap", &wrap.to_string(),
                     "-reset_timestamps", "1",
                 ]);
-                cmd.arg(dir.join("seg_%03d.ts"));
+                cmd.arg("-segment_list").arg(replay.dir.path().join(ffmpeg::SEGMENT_TIMES));
+                cmd.arg(replay.dir.path().join("seg_%03d.ts"));
                 cmd.stdout(Stdio::null()).stderr(Stdio::piped());
                 paths::log(format!("[{tag}] starting: {:?}", cmd));
 
@@ -621,6 +681,9 @@ fn spawn_recorder_thread(
                 } else {
                     None
                 };
+                // Track indexes must match the pipes that actually opened.
+                replay.sources = feeds.iter().map(|(_, source)| source.clone()).collect();
+                *buffer.lock() = Some(Arc::new(replay));
                 *status.lock() = RecStatus::Recording;
                 let _ = events.send(AppEvent::StatusChanged);
                 let started = std::time::Instant::now();
@@ -686,6 +749,7 @@ fn spawn_recorder_thread(
                     }
                     std::thread::sleep(Duration::from_millis(250));
                 }
+                buffer.lock().take();
                 drop(feeds);
                 if retry_now {
                     continue;
@@ -703,11 +767,48 @@ fn spawn_recorder_thread(
                 }
             }
         })
-        .expect("spawn recorder thread");
+        .expect("spawn recorder thread")
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restart_protects_pending_saves_and_reclaims_only_abandoned_segments() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        let active = Arc::new(ReplayBuffer::new(root.path()).unwrap());
+        let pending = active.clone();
+        let segment = active.dir.path().join("seg_000.ts");
+        std::fs::write(&segment, b"old recording").unwrap();
+        drop(active);
+        let next = ReplayBuffer::new(root.path()).unwrap();
+        assert_ne!(next.dir.path(), pending.dir.path());
+        let stale = root.path().join("raven-interrupted");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join(BUFFER_MARKER), b"").unwrap();
+        std::fs::write(stale.join("seg_001.ts"), b"interrupted").unwrap();
+        std::fs::write(stale.join("personal.ts"), b"unrelated").unwrap();
+        reclaim_buffers(root.path());
+        assert!(!stale.join("seg_001.ts").exists());
+        assert!(stale.join("personal.ts").exists());
+        assert_eq!(std::fs::read(&segment).unwrap(), b"old recording");
+        drop(pending);
+        assert!(!segment.exists());
+    }
+
+    #[test]
+    fn app_activity_is_measured_on_the_delayed_timeline() {
+        use super::*;
+        let source = Source::new_fed(SourceKind::App, 48000, 2);
+        let delay = Duration::from_millis(400);
+        let window = Duration::from_secs(5);
+        let press = SystemTime::now() - Duration::from_millis(350);
+        assert!(clip_tracks(std::slice::from_ref(&source), press, window, delay).is_empty());
+        source.push(&[0.5, 0.5]);
+        assert_eq!(clip_tracks(std::slice::from_ref(&source), press, window, delay).len(), 1);
+        assert!(clip_tracks(&[source], press - Duration::from_secs(2), window, delay).is_empty());
+    }
+
     /// What worked and failed on the laptop from GitHub issue 1.
     #[test]
     fn picks_an_encoder_for_the_gpu() {

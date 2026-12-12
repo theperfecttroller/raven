@@ -36,6 +36,16 @@ struct Job {
 /// Uploads by clip id. Finished ones stay until the clip page collects them.
 static JOBS: Mutex<BTreeMap<i64, Job>> = Mutex::new(BTreeMap::new());
 
+static EVENTS: std::sync::OnceLock<crossbeam_channel::Sender<crate::events::AppEvent>> = std::sync::OnceLock::new();
+
+pub fn init(events: crossbeam_channel::Sender<crate::events::AppEvent>) {
+    let _ = EVENTS.set(events);
+}
+
+pub fn running(id: i64) -> bool {
+    matches!(state(id), Some(State::Running { .. }))
+}
+
 /// Parts sent at the same time.
 const PARALLEL_PARTS: u64 = 4;
 
@@ -72,6 +82,9 @@ pub fn start(clip: &Clip, server: &str, key: &str, library: Arc<Mutex<Library>>)
     }
     let total = std::fs::metadata(&clip.path).map(|m| m.len()).map_err(|_| anyhow!("The clip file is missing."))?;
     let cancel = Arc::new(AtomicBool::new(false));
+    let guard = library.lock();
+    anyhow::ensure!(guard.clip(clip.id).is_some_and(|c| c.path == clip.path && c.revision == clip.revision && c.trashed_at.is_none()),
+        "The clip changed. Reopen it and try again.");
     {
         let mut jobs = JOBS.lock();
         if matches!(jobs.get(&clip.id), Some(Job { state: State::Running { .. }, .. })) {
@@ -79,17 +92,17 @@ pub fn start(clip: &Clip, server: &str, key: &str, library: Arc<Mutex<Library>>)
         }
         jobs.insert(clip.id, Job { state: State::Running { sent: 0, total }, cancel: cancel.clone() });
     }
+    drop(guard);
+    let id = clip.id;
     let clip = clip.clone();
-    std::thread::Builder::new().name(format!("upload-{}", clip.id)).spawn(move || {
+    let spawned = std::thread::Builder::new().name(format!("upload-{}", clip.id)).spawn(move || {
         let result = run(&clip, &server, &key, &cancel);
         let state = match result {
-            Ok(up) => {
-                if let Err(e) = library.lock().set_upload(clip.id, Some(&up)) {
-                    paths::log(format!("upload {}: saving the link failed: {e}", clip.id));
-                }
-                paths::log(format!("upload {}: {}", clip.id, up.url));
-                State::Done(up)
-            }
+            Ok(up) => match library.lock().finish_upload(clip.id, clip.revision, &up) {
+                Ok(true) => State::Done(up),
+                Ok(false) => State::Failed("The recording changed. The uploaded version is listed under earlier uploads.".into()),
+                Err(e) => State::Failed(format!("Couldn't save the share link ({e}). Uploaded copy: {}", up.url)),
+            },
             Err(_) if cancel.load(Ordering::Relaxed) => State::Cancelled,
             Err(e) => {
                 paths::log(format!("upload {} failed: {e:#}", clip.id));
@@ -99,7 +112,14 @@ pub fn start(clip: &Clip, server: &str, key: &str, library: Arc<Mutex<Library>>)
         if let Some(j) = JOBS.lock().get_mut(&clip.id) {
             j.state = state;
         }
-    })?;
+        if let Some(tx) = EVENTS.get() {
+            let _ = tx.send(crate::events::AppEvent::LibraryChanged);
+        }
+    });
+    if let Err(e) = spawned {
+        JOBS.lock().remove(&id);
+        return Err(e.into());
+    }
     Ok(())
 }
 

@@ -17,6 +17,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  debug:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test with overflow checks
+        run: cargo test --locked
+
   build:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -31,11 +41,18 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      - name: Install FFmpeg for media tests
+        run: choco install ffmpeg -y --no-progress
+
       - name: Test
+        env:
+          RAVEN_REQUIRE_FFMPEG: "1"
         run: cargo test --release --locked
 
       - name: Check the clip host's code
-        run: node --check upload-worker/src/index.js
+        run: |
+          node --check upload-worker/src/index.js
+          node --test upload-worker/test/lifetime.test.mjs
 
       - uses: actions/upload-artifact@v4
         with:

@@ -5,8 +5,8 @@
 // embeds in Discord. Clips are deleted LIFETIME_DAYS days after upload by the
 // hourly cleanup (scheduled() below), unless someone chose to keep them.
 //
-// Each clip's lifetime can be changed in KV: "life:<id>" with metadata
-// {keep: true} (never deleted) or {expires: <unix ms>}. No entry = the default.
+// R2 stores per-clip lifetime overrides. Conditional writes serialize a keep
+// request with expiration. Existing KV lifetime entries remain readable.
 //
 // API (all need "Authorization: Bearer <upload key>" except DELETE /api/clips):
 //   POST   /api/uploads                         {size, title, game, width, height, duration}
@@ -173,8 +173,11 @@ async function deleteClip(req, env, id) {
   if (!ID_RE.test(id)) return error(404, "Not found");
   if (!(await env.BUCKET.head(videoKey(id)))) return json({ ok: true }); // already gone (expired or deleted)
   if (!(await ownedClip(req, env, id))) return error(403, "Wrong delete token");
-  await env.BUCKET.delete([videoKey(id), thumbKey(id)]);
-  await env.KEYS.delete(lifeKey(id));
+  const record = await readLife(env, id);
+  if (!record.life?.deleting && !(await writeLife(env, id, record, { deleting: true }))) {
+    return error(409, "The clip changed. Try again.");
+  }
+  await removeClip(env, id);
   return json({ ok: true });
 }
 
@@ -185,8 +188,38 @@ async function keepClip(req, env, id, keep) {
   // Letting a kept clip expire again gives it the usual time from now, so it
   // doesn't vanish the moment someone changes their mind.
   const life = keep ? { keep: true } : { expires: Date.now() + lifetimeMs(env) };
-  await env.KEYS.put(lifeKey(id), "", { metadata: life });
+  const record = await readLife(env, id);
+  if (record.life?.deleting || !(await writeLife(env, id, record, life))) {
+    return error(409, "The clip is being changed or deleted. Try again.");
+  }
+  // A deletion may have finished between the initial head and readLife.
+  if (!(await env.BUCKET.head(videoKey(id)))) return error(404, "This upload is gone.");
   return json({ kept: keep, expires: life.expires ?? null });
+}
+
+const lifetimeKey = (id) => `lifetime/${id}.json`;
+
+async function readLife(env, id) {
+  const obj = await env.BUCKET.get(lifetimeKey(id));
+  if (obj) return { etag: obj.etag, life: await obj.json() };
+  return { life: (await env.KEYS.getWithMetadata(lifeKey(id))).metadata };
+}
+
+// A stale cleanup snapshot cannot overwrite an accepted keep, including
+// the first change on a clip that has never had an R2 lifetime record.
+async function writeLife(env, id, record, life) {
+  const onlyIf = record.etag
+    ? { etagMatches: record.etag }
+    : new Headers({ "If-None-Match": "*" });
+  return env.BUCKET.put(lifetimeKey(id), JSON.stringify(life), {
+    onlyIf, customMetadata: { state: JSON.stringify(life) },
+  });
+}
+
+async function removeClip(env, id) {
+  await env.BUCKET.delete([videoKey(id), thumbKey(id)]);
+  await env.KEYS.delete(lifeKey(id));
+  await env.BUCKET.delete(lifetimeKey(id));
 }
 
 // When a clip will be deleted (unix ms), or null if it's kept.
@@ -205,6 +238,16 @@ async function cleanUp(env) {
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
 
+  // List overrides in bulk. Recheck each candidate before claiming deletion.
+  do {
+    const page = await env.BUCKET.list({ prefix: "lifetime/", cursor, include: ["customMetadata"] });
+    for (const o of page.objects) {
+      const m = /^lifetime\/([A-Za-z0-9]{8})\.json$/.exec(o.key);
+      if (m && o.customMetadata?.state) lives.set(m[1], JSON.parse(o.customMetadata.state));
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+
   const now = Date.now();
   const videos = new Set();
   const thumbs = [];
@@ -221,22 +264,34 @@ async function cleanUp(env) {
       }
       videos.add(m[1]);
       const exp = expiresAt(o, lives.get(m[1]), env);
-      if (exp !== null && now >= exp) doomed.push(m[1]);
+      if (lives.get(m[1])?.deleting || (exp !== null && now >= exp)) doomed.push([m[1], o]);
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
 
-  for (const id of doomed) {
-    await env.BUCKET.delete([videoKey(id), thumbKey(id)]);
-    await env.KEYS.delete(lifeKey(id));
+  let deleted = 0;
+  for (const [id, video] of doomed) {
+    const record = await readLife(env, id);
+    if (!record.life?.deleting) {
+      const exp = expiresAt(video, record.life, env);
+      if (exp === null || exp > now) continue;
+      if (!(await writeLife(env, id, record, { deleting: true }))) continue;
+    }
+    await removeClip(env, id);
+    deleted++;
   }
   // Thumbnails of uploads that never finished.
   const day = 86400000;
   const orphans = thumbs.filter((o) => !videos.has(o.key.slice(6, 14)) && now - o.uploaded.getTime() > day);
   if (orphans.length) await env.BUCKET.delete(orphans.map((o) => o.key));
   // Keep/expiry entries of clips that are gone some other way.
-  for (const id of lives.keys()) if (!videos.has(id)) await env.KEYS.delete(lifeKey(id));
-  if (doomed.length || orphans.length) console.log(`cleanup: deleted ${doomed.length} clips, ${orphans.length} stray thumbnails`);
+  for (const id of lives.keys()) {
+    if (!videos.has(id) && !(await env.BUCKET.head(videoKey(id)))) {
+      await env.KEYS.delete(lifeKey(id));
+      await env.BUCKET.delete(lifetimeKey(id));
+    }
+  }
+  if (deleted || orphans.length) console.log(`cleanup: deleted ${deleted} clips, ${orphans.length} stray thumbnails`);
 }
 
 async function authenticate(req, env) {
@@ -269,7 +324,8 @@ async function page(env, id, url) {
   const thumb = `${url.origin}/f/${id}.jpg`;
   const title = m.title || "Clip";
   const by = [m.game, m.uploader].filter(Boolean).join(" · ");
-  const life = (await env.KEYS.getWithMetadata(lifeKey(id))).metadata;
+  const { life } = await readLife(env, id);
+  if (life?.deleting) return notFoundPage();
   const expires = expiresAt(obj, life, env);
   const days = expires === null ? 0 : Math.max(0, Math.ceil((expires - Date.now()) / 86400000));
   const lifeText = expires === null ? "Kept forever" : days === 1 ? "Expires in 1 day" : `Expires in ${days} days`;

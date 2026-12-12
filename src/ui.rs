@@ -3,7 +3,6 @@
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -101,6 +100,7 @@ pub struct RavenApp {
     /// Settings → clip sound volume, in percent.
     clip_volume: Entity<SliderState>,
     capturing_for: Option<ClipTarget>,
+    assignment: u64,
     mic_select: Entity<SelectState<Vec<String>>>,
     /// "Add app" for apps on their own track: apps playing sound right now.
     app_select: Entity<SelectState<Vec<String>>>,
@@ -338,7 +338,10 @@ impl RavenApp {
         cx.subscribe_in(&clips_dir_input, window, |this, state, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 let v = state.read(cx).value().trim().to_string();
-                let p = PathBuf::from(&v);
+                let Ok(p) = std::path::absolute(&v) else {
+                    window.push_notification(Notification::error("Invalid clips folder"), cx);
+                    return;
+                };
                 if !v.is_empty() && p != this.settings.clips_dir {
                     if std::fs::create_dir_all(&p).is_ok() {
                         this.update_settings(true, cx, |s| s.clips_dir = p);
@@ -396,6 +399,13 @@ impl RavenApp {
         })
         .detach();
 
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.cancel_assignment();
+                cx.notify();
+            }
+        }).detach();
+
         // Close button hides to tray instead of quitting.
         window.on_window_should_close(cx, {
             let this = cx.entity().downgrade();
@@ -404,6 +414,7 @@ impl RavenApp {
                 if to_tray {
                     if let Some(e) = this.upgrade() {
                         e.update(cx, |app, cx| {
+                            app.cancel_assignment();
                             app.detail = None; // stop playback
                             app.fullscreen = false;
                             cx.notify();
@@ -486,6 +497,7 @@ impl RavenApp {
             upload_key_input,
             clip_volume,
             capturing_for: None,
+            assignment: 0,
             mic_select,
             app_select,
             apps_playing: Vec::new(),
@@ -681,7 +693,7 @@ impl RavenApp {
         self.reload(cx);
         match result {
             Ok(n) if n > 0 => window.push_notification(
-                Notification::info(if n == 1 { "Clip deleted forever".to_string() } else { format!("{n} clips deleted forever") }),
+                Notification::info(if n == 1 { "Removed from trash".to_string() } else { format!("Removed {n} clips from trash") }),
                 cx,
             ),
             Ok(_) => {}
@@ -708,17 +720,27 @@ impl RavenApp {
                 window.push_notification(Notification::error(msg), cx);
             }
             AppEvent::LibraryChanged => self.reload(cx),
+            AppEvent::OverLimit(bytes) => window.push_notification(Notification::warning(format!(
+                "Recording saved. The library is {} over its limit. Recent clips are protected for a minute. Increase the limit or free space.",
+                fmt_size(bytes)
+            )), cx),
             AppEvent::StatusChanged => {
                 self.statuses = self.capture.statuses();
                 cx.notify();
             }
-            AppEvent::Hotkey(HotkeyEvent::Captured(hk)) => {
+            AppEvent::Hotkey(HotkeyEvent::Captured(assignment, hk)) => {
+                if self.assignment != assignment { return; }
+                if self.page != Page::Settings || !window.is_window_active() {
+                    self.cancel_assignment();
+                    return;
+                }
                 if let Some(target) = self.capturing_for.take() {
                     self.update_settings(false, cx, |s| s.set_hotkey(&target, Some(hk)));
                     cx.notify(); // also when the same key was pressed again
                 }
             }
-            AppEvent::Hotkey(HotkeyEvent::CaptureCancelled) => {
+            AppEvent::Hotkey(HotkeyEvent::CaptureCancelled(assignment)) => {
+                if self.assignment != assignment { return; }
                 self.capturing_for = None;
                 cx.notify();
             }
@@ -943,8 +965,8 @@ impl RavenApp {
             self.capture.set_settings(self.settings.clone());
         }
         if self.settings.auto_cleanup && (!before.auto_cleanup || before.max_library_gb != self.settings.max_library_gb) {
-            let n = self.library.lock().cleanup(self.settings.max_library_gb);
-            if n > 0 {
+            let cleanup = self.library.lock().cleanup(self.settings.max_library_gb);
+            if cleanup.removed > 0 {
                 self.reload(cx);
             }
         }
@@ -985,7 +1007,11 @@ impl RavenApp {
     }
 
     fn open_clip(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(clip) = self.clips.iter().find(|c| c.id == id).cloned() else { return };
+        let Some(clip) = self.library.lock().clip(id).filter(|c| c.trashed_at.is_none()) else { return };
+        if !clip.path.is_file() {
+            window.push_notification(Notification::warning("Clip unavailable. Reconnect its drive or restore the file."), cx);
+            return;
+        }
         let view = cx.new(|cx| {
             ClipView::new(clip, self.library.clone(), self.albums.clone(), self.settings.clone(), self.capture.encoder(), window, cx)
         });
@@ -1049,6 +1075,7 @@ impl RavenApp {
                 if this.page != page {
                     this.clear_selection(cx);
                 }
+                this.cancel_assignment();
                 this.page = page.clone();
                 this.detail = None;
                 this.renaming_album = false;
@@ -1617,7 +1644,7 @@ impl RavenApp {
                             .flex_1()
                             .child(div().text_xl().font_bold().child("Trash"))
                             .child(div().text_xs().text_color(theme.muted_foreground).child(format!(
-                                "{n} clip{plural} · {} · Auto-cleanup empties the trash first when the library is full",
+                                "{n} clip{plural} · {} · Medal originals are kept when you empty the trash",
                                 fmt_size(total)
                             ))),
                     )
@@ -1754,17 +1781,17 @@ impl RavenApp {
                             .child(div().flex_1())
                             .child(if confirming {
                                 button(("purge", id as usize))
-                                    .label("Delete forever?")
+                                    .label(if clip.linked { "Remove link?" } else { "Delete forever?" })
                                     .danger()
                                     .small()
                                     .on_click(cx.listener(move |this, _, window, cx| this.purge_clips(&[id], window, cx)))
                             } else {
                                 button(("purge", id as usize))
                                     .icon(Icon::empty().path(crate::TRASH_ICON))
-                                    .label("Delete forever")
+                                    .label(if clip.linked { "Remove link" } else { "Delete forever" })
                                     .ghost()
                                     .small()
-                                    .tooltip("Delete the file now (it won't go to the Recycle Bin)")
+                                    .tooltip(if clip.linked { "Remove from Raven and keep the Medal file" } else { "Delete the file now (it won't go to the Recycle Bin)" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.confirm_purge = Some(id);
                                         cx.notify();
@@ -2003,6 +2030,11 @@ impl RavenApp {
         .detach();
     }
 
+    fn cancel_assignment(&mut self) {
+        self.capturing_for = None;
+        hotkey::set_capturing(None);
+    }
+
     /// The button that shows and changes a clip hotkey, with an x to remove
     /// it. `i` keeps the buttons' ids apart.
     fn hotkey_button(&self, i: usize, target: ClipTarget, cx: &mut Context<Self>) -> Div {
@@ -2026,13 +2058,17 @@ impl RavenApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let start = this.capturing_for.as_ref() != Some(&target);
                         this.capturing_for = start.then(|| target.clone());
-                        hotkey::set_capturing(start);
+                        this.assignment = this.assignment.wrapping_add(1);
+                        hotkey::set_capturing(start.then_some(this.assignment));
                         cx.notify();
                     })),
             )
             .when(hk.is_some(), |d| {
                 d.child(button(("clear-hotkey", i)).icon(IconName::Close).ghost().xsmall().tooltip("Remove hotkey").on_click(
-                    cx.listener(move |this, _, _, cx| this.update_settings(false, cx, |s| s.set_hotkey(&to_clear, None))),
+                    cx.listener(move |this, _, _, cx| {
+                        this.cancel_assignment();
+                        this.update_settings(false, cx, |s| s.set_hotkey(&to_clear, None));
+                    }),
                 ))
             })
     }
@@ -2700,10 +2736,10 @@ impl RavenApp {
         let theme = cx.theme().clone();
         let (count, size) = {
             let clips = &self.clips;
-            let owned: Vec<&Clip> = clips.iter().chain(&self.trash).filter(|c| c.owned()).collect();
+            let owned: Vec<&Clip> = clips.iter().filter(|c| c.owned()).collect();
             (owned.len(), owned.iter().map(|c| c.size).sum::<u64>())
         };
-        let linked = self.clips.iter().filter(|c| !c.owned()).count();
+        let linked = self.clips.iter().chain(&self.trash).filter(|c| !c.owned()).count();
         v_flex()
             .mt_3()
             .p_4()
@@ -2714,8 +2750,7 @@ impl RavenApp {
             .child(div().text_sm().font_bold().child("Uninstall Raven?"))
             .child(div().text_xs().text_color(theme.muted_foreground).child(
                 "Raven stops recording and closes. It removes itself from startup, deletes its settings, library and \
-                 thumbnails, its replay buffer and the clips in its trash, then deletes raven.exe and the ffmpeg files \
-                 next to it.",
+                 thumbnails, its replay buffer and the clips in its trash, then deletes raven.exe and bundled FFmpeg.",
             ))
             .child(
                 h_flex()
@@ -2752,10 +2787,9 @@ impl RavenApp {
                     .child(button("uninstall-go").label("Uninstall").danger().small().on_click(cx.listener(
                         |this, _, window, cx| {
                             this.capture.stop_all();
-                            let files: Option<Vec<PathBuf>> = this
-                                .uninstall_clips
-                                .then(|| this.library.lock().clips().into_iter().filter(Clip::owned).map(|c| c.path).collect());
-                            match shell::uninstall(&this.settings.clips_dir, files.as_deref()) {
+                            let result = this.library.lock().uninstall_files(this.uninstall_clips)
+                                .and_then(|files| shell::uninstall(&this.settings.clips_dir, &files, this.uninstall_clips));
+                            match result {
                                 Ok(()) => cx.quit(),
                                 Err(e) => {
                                     window.push_notification(Notification::error(format!("Couldn't uninstall: {e}")), cx);
@@ -2776,6 +2810,9 @@ impl RavenApp {
 
 impl Render for RavenApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.page != Page::Settings && self.capturing_for.is_some() {
+            self.cancel_assignment();
+        }
         if self.hwnd.is_none() {
             self.hwnd = remember_own_window();
             if let Some(h) = self.hwnd {

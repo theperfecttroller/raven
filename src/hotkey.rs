@@ -106,14 +106,14 @@ pub enum HotkeyEvent {
     /// A bound hotkey fired.
     Triggered(ClipTarget),
     /// Key captured while in "press a key" mode.
-    Captured(Hotkey),
+    Captured(u64, Hotkey),
     /// Capture cancelled with Escape.
-    CaptureCancelled,
+    CaptureCancelled(u64),
 }
 
 struct HookState {
     bindings: Vec<(Hotkey, ClipTarget)>,
-    capturing: bool,
+    capturing: Option<u64>,
     down: HashSet<u32>,
     tx: Sender<HotkeyEvent>,
 }
@@ -124,7 +124,7 @@ static STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
 pub fn start(tx: Sender<HotkeyEvent>) {
     let _ = STATE.set(Mutex::new(HookState {
         bindings: Vec::new(),
-        capturing: false,
+        capturing: None,
         down: HashSet::new(),
         tx,
     }));
@@ -151,7 +151,7 @@ pub fn set_bindings(bindings: Vec<(Hotkey, ClipTarget)>) {
     }
 }
 
-pub fn set_capturing(capturing: bool) {
+pub fn set_capturing(capturing: Option<u64>) {
     if let Some(s) = STATE.get() {
         s.lock().capturing = capturing;
     }
@@ -176,19 +176,19 @@ fn on_press(vk: u32) -> bool {
     let Some(state) = STATE.get() else { return false };
     let mut s = state.lock();
     if !s.down.insert(vk) {
-        return s.capturing; // auto-repeat
+        return s.capturing.is_some(); // auto-repeat
     }
-    if s.capturing {
+    if let Some(assignment) = s.capturing {
         if vk == 0x1B {
-            s.capturing = false;
-            let _ = s.tx.send(HotkeyEvent::CaptureCancelled);
+            s.capturing = None;
+            let _ = s.tx.send(HotkeyEvent::CaptureCancelled(assignment));
             return true;
         }
         if is_modifier(vk) {
             return false;
         }
-        s.capturing = false;
-        let _ = s.tx.send(HotkeyEvent::Captured(current(vk)));
+        s.capturing = None;
+        let _ = s.tx.send(HotkeyEvent::Captured(assignment, current(vk)));
         return true;
     }
     if is_modifier(vk) {

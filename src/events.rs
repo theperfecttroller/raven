@@ -11,6 +11,7 @@ pub enum AppEvent {
     /// after its `ClipSaved` / `ClipFailed`).
     ClipSettled(u64),
     ClipSaved(i64),
+    OverLimit(u64),
     ClipFailed(String),
     /// Something changed the library outside the UI (cleanup, trim).
     LibraryChanged,

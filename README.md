@@ -57,20 +57,22 @@ save two clips.
 - Built-in player with seeking, fullscreen and per-track volume
 - Trim: save a trimmed copy, or trim the original
 - Trash: deleted clips can be restored
-- Optional auto-cleanup by size limit; favorites and album clips are never
-  deleted
+- Optional storage limit with a one-minute grace period for new recordings.
+  Cleanup skips active uploads, favorites and album clips outside the trash.
 - A sound plays the moment you clip (not recorded into the clip). Pick your
   own sound file in Settings → Audio → Clip sound
 - **Share as a link (optional):** "Upload and copy link" on a clip's page
   uploads it to a Raven clip host that you or a friend runs, and copies a link
   that plays in the browser and embeds in Discord. Links expire after 7 days
-  unless you press **Keep forever** on the clip's page (see [Uploads](#uploads))
+  unless you press **Keep forever** on the clip's page (see [Uploads](#uploads)).
+  After editing an original, its existing link still shows the earlier version.
+  You can delete that upload or share the edit through a new link.
 - **Import from Medal:** Settings → Import → "Find Medal clips" adds your
   Medal clips without moving or copying them. Each goes under its game, and
   you tick which Medal albums come along (matched to Raven albums by name).
   Clips that aren't in an album are left out unless you tick "Also import
   clips that aren't in an album".
-  Linked clips are never auto-cleaned up or deleted on uninstall
+  Removing a link leaves the Medal original in place. Save a copy to edit it.
 - Warns (tray tooltip, sidebar and a notification) when the clips drive has
   less than 2 GB free, before recording starts failing
 - Updates itself from this repo's releases, and shows what changed after each
@@ -138,6 +140,11 @@ Raven can exempt it. "Let it expire" undoes that and gives the link another 7
 days. Only the uploader's Raven can do either (it proves it with the clip's
 delete token). Don't add an expiry lifecycle rule for `clips/`: it would delete
 kept clips too.
+
+When upgrading to 0.11, redeploy the Worker to get the fix for **Keep
+forever** during an hourly cleanup. The Worker reads existing KV settings
+and stores new lifetime changes in the same R2 bucket under `lifetime/`.
+Keep both bindings and leave these records in place.
 
 ## Performance notes
 

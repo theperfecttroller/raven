@@ -39,6 +39,32 @@ pub fn log(msg: impl AsRef<str>) {
     eprintln!("{}", msg.as_ref());
 }
 
+/// Windows rename without replacement. Two concurrent publishers cannot
+/// overwrite each other even if they chose the same name.
+pub fn move_new(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    use windows::core::HSTRING;
+    unsafe {
+        // No REPLACE_EXISTING or COPY_ALLOWED. In particular, trash on
+        // another drive must leave the original in place.
+        MoveFileExW(&HSTRING::from(src.as_os_str()), &HSTRING::from(dest.as_os_str()), MOVE_FILE_FLAGS(0))
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+    }
+}
+
+pub fn publish(src: &std::path::Path, dir: &std::path::Path, stem: &str) -> std::io::Result<PathBuf> {
+    for n in 1u64.. {
+        let name = if n == 1 { format!("{stem}.mp4") } else { format!("{stem} ({n}).mp4") };
+        let dest = dir.join(name);
+        match move_new(src, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
 /// Thumbnails live next to the database so they never clutter the clips folder.
 pub fn thumbs_dir() -> PathBuf {
     let dir = data_dir().join("thumbs");

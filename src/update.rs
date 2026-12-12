@@ -134,8 +134,13 @@ pub fn current_version() -> String {
 /// Running straight out of Cargo's target folder: updated with git and a
 /// rebuild, never by replacing the exe.
 pub fn is_source_build() -> bool {
-    let dir = paths::exe_dir().to_string_lossy().to_lowercase();
-    dir.ends_with(r"\target\release") || dir.ends_with(r"\target\debug")
+    is_build_dir(&paths::exe_dir())
+}
+
+fn is_build_dir(dir: &Path) -> bool {
+    let path = dir.to_string_lossy().to_lowercase();
+    path.ends_with(r"\target\release") || path.ends_with(r"\target\debug")
+        || path.contains(r"\target\debug\build\") || path.contains(r"\target\release\build\")
 }
 
 fn version_parts(v: &str) -> Vec<u64> {
@@ -161,6 +166,9 @@ fn staged_dir(version: &str) -> PathBuf {
 
 /// The newest complete download that's newer than this copy.
 pub fn staged() -> Option<(String, PathBuf)> {
+    if is_source_build() || trial_path().exists() {
+        return None;
+    }
     let current = current_version();
     let mut best: Option<(String, PathBuf)> = None;
     for e in std::fs::read_dir(update_dir()).ok()?.flatten() {
@@ -430,21 +438,21 @@ fn download(agent: &ureq::Agent, source: &Source, release: &Release) -> Result<(
 }
 
 /// Every file under `dir`, as paths relative to it.
-fn files_in(dir: &Path) -> Vec<PathBuf> {
+fn files_in(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(dir.join(&rel)) else { continue };
-        for e in rd.flatten() {
-            let r = rel.join(e.file_name());
-            match e.file_type() {
-                Ok(t) if t.is_dir() => stack.push(r),
-                Ok(_) => out.push(r),
-                Err(_) => {}
+        for entry in std::fs::read_dir(dir.join(&rel))? {
+            let entry = entry?;
+            let r = rel.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                stack.push(r);
+            } else {
+                out.push(r);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Move `path` aside so a new file can take its place (works on running exes).
@@ -452,10 +460,11 @@ fn move_aside(path: &Path) -> Result<PathBuf> {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     for n in 0..20 {
         let aside = path.with_file_name(if n == 0 { format!("{name}{OLD_SUFFIX}") } else { format!("{name}{OLD_SUFFIX}{n}") });
-        if aside.exists() && std::fs::remove_file(&aside).is_err() {
-            continue; // an earlier copy that's still running
+        match paths::move_new(path, &aside) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("couldn't replace {}", path.display())),
         }
-        std::fs::rename(path, &aside).with_context(|| format!("couldn't replace {}", path.display()))?;
         return Ok(aside);
     }
     bail!("couldn't replace {}", path.display())
@@ -465,30 +474,18 @@ fn move_aside(path: &Path) -> Result<PathBuf> {
 /// back the way it was. The staged files are removed once installed, so a
 /// broken update can't install itself over and over.
 pub fn install(staged: &Path) -> Result<()> {
+    anyhow::ensure!(!is_source_build(), "Source builds must be updated by rebuilding");
+    anyhow::ensure!(!trial_path().exists(), "Previous update is still being verified");
+    anyhow::ensure!(staged.join("raven.exe").is_file(), "Missing staged Raven executable");
     let target = paths::exe_dir();
-    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    let result = (|| -> Result<()> {
-        for rel in files_in(staged) {
-            if rel.as_os_str() == READY_MARK {
-                continue;
-            }
-            let dest = target.join(&rel);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let aside = if dest.exists() { Some(move_aside(&dest)?) } else { None };
-            done.push((dest.clone(), aside));
-            std::fs::copy(staged.join(&rel), &dest).with_context(|| format!("couldn't write {}", dest.display()))?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = result {
-        for (dest, aside) in done.into_iter().rev() {
-            let _ = std::fs::remove_file(&dest);
-            if let Some(a) = aside {
-                let _ = std::fs::rename(&a, &dest);
-            }
-        }
+    let to = std::fs::read_to_string(staged.join(READY_MARK))?.trim().to_string();
+    let files: Vec<_> = files_in(staged)?.into_iter()
+        .filter(|rel| rel.as_os_str() != READY_MARK)
+        .map(|rel| (target.join(&rel), Some(staged.join(rel))))
+        .collect();
+    if let Err(e) = replace_files(&files, |done| {
+        write_trial(&Trial { from: current_version(), to, starts: 0, files: done.to_vec() })
+    }) {
         let msg = format!(
             "Couldn't install the update: {e:#}. If Raven is in a protected folder such as Program Files, \
              move it somewhere like Documents."
@@ -496,12 +493,6 @@ pub fn install(staged: &Path) -> Result<()> {
         paths::log(&msg);
         set(Status::Failed(msg.clone()));
         bail!(msg);
-    }
-    // Remember how to undo this, until the new version has proved itself.
-    let to = std::fs::read_to_string(staged.join(READY_MARK)).unwrap_or_default().trim().to_string();
-    let trial = Trial { from: current_version(), to, starts: 0, files: done };
-    if let Err(e) = write_trial(&trial) {
-        paths::log(format!("update: couldn't save how to undo the update: {e:#}"));
     }
     let _ = std::fs::remove_dir_all(update_dir());
     paths::log(format!("update: installed into {}", target.display()));
@@ -517,10 +508,79 @@ fn read_trial() -> Option<Trial> {
 }
 
 fn write_trial(trial: &Trial) -> Result<()> {
-    std::fs::write(trial_path(), serde_json::to_string_pretty(trial)?)?;
+    let tmp = tempfile::NamedTempFile::new_in(paths::exe_dir())?;
+    std::fs::write(tmp.path(), serde_json::to_string_pretty(trial)?)?;
+    tmp.persist(trial_path())?;
     crate::shell::hide(&trial_path());
     Ok(())
 }
+
+type Replacement = (PathBuf, Option<PathBuf>);
+
+fn discard_backups(files: &[Replacement]) {
+    for (_, aside) in files {
+        if let Some(path) = aside {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Stage every copy on its destination drive before touching any installed
+/// file. Undo a failed install or rollback with renames, even on a full disk.
+fn replace_files(files: &[Replacement], commit: impl FnOnce(&[Replacement]) -> Result<()>) -> Result<()> {
+    let mut prepared = Vec::new();
+    for (dest, source) in files {
+        let copy = if let Some(source) = source {
+            let dir = dest.parent().context("missing update folder")?;
+            std::fs::create_dir_all(dir)?;
+            let tmp = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
+            std::fs::copy(source, &tmp).with_context(|| format!("reading {}", source.display()))?;
+            Some(tmp)
+        } else { None };
+        prepared.push((dest, copy));
+    }
+    let mut displaced = Vec::new();
+    let result = (|| -> Result<()> {
+        for (dest, copy) in prepared {
+            let aside = if dest.try_exists()? { Some(move_aside(dest)?) } else { None };
+            displaced.push((dest.clone(), aside));
+            if let Some(tmp) = copy {
+                tmp.persist_noclobber(dest)?;
+            }
+        }
+        commit(&displaced)
+    })();
+    if let Err(e) = result {
+        let mut failures = Vec::new();
+        for (dest, aside) in displaced.into_iter().rev() {
+            let undo = if let Some(current) = aside {
+                std::fs::rename(current, &dest)
+            } else {
+                match std::fs::remove_file(&dest) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                }
+            };
+            if let Err(err) = undo {
+                failures.push(format!("{} ({err})", dest.display()));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("{e:#}. Couldn't reinstate {}. Backups retained.", failures.join(", "));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn restore_files(files: &[Replacement]) -> Result<()> {
+    replace_files(files, |displaced| {
+        discard_backups(displaced);
+        Ok(())
+    })
+}
+
+static RECOVERY_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Call first thing at startup. If this copy is a fresh update that already
 /// started once without proving itself (it crashed, or was killed, within a
@@ -528,6 +588,9 @@ fn write_trial(trial: &Trial) -> Result<()> {
 /// `true`, and this copy should exit. Otherwise counts this start (and, if an
 /// update is on trial, `trial_passed` must be called once it has run a while).
 pub fn check_trial(hidden: bool) -> bool {
+    if is_source_build() {
+        return false;
+    }
     let Some(mut trial) = read_trial() else { return false };
     if trial.to != current_version() {
         // Not the version the trial is about (files replaced by hand?).
@@ -543,25 +606,13 @@ pub fn check_trial(hidden: bool) -> bool {
         "update: Raven {} didn't run properly after the update; going back to Raven {}",
         trial.to, trial.from
     ));
-    for (dest, aside) in trial.files.iter().rev() {
-        // This copy's own files may be running, so move them aside rather
-        // than deleting them; the old version's clean-up removes them.
-        if dest.exists() {
-            let name = dest.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let bad = dest.with_file_name(format!("{name}{OLD_SUFFIX}-failed"));
-            let _ = std::fs::remove_file(&bad);
-            if let Err(e) = std::fs::rename(dest, &bad) {
-                paths::log(format!("update: couldn't move {} aside: {e}", dest.display()));
-                continue;
-            }
-        }
-        if let Some(aside) = aside {
-            if let Err(e) = std::fs::rename(aside, dest) {
-                paths::log(format!("update: couldn't put back {}: {e}", dest.display()));
-            }
-        }
+    if let Err(e) = restore_files(&trial.files) {
+        RECOVERY_FAILED.store(true, Ordering::SeqCst);
+        paths::log(format!("update: rollback incomplete, retained recovery files: {e:#}"));
+        return false;
     }
     let _ = std::fs::remove_file(trial_path());
+    discard_backups(&trial.files);
     let _ = std::fs::write(paths::data_dir().join(BAD_VERSION_FILE), &trial.to);
     if let Err(e) = relaunch(hidden) {
         paths::log(format!("update: couldn't start Raven {}: {e:#}", trial.from));
@@ -572,14 +623,19 @@ pub fn check_trial(hidden: bool) -> bool {
 
 /// Is an update on trial (see `check_trial`)?
 pub fn on_trial() -> bool {
-    read_trial().is_some_and(|t| t.to == current_version())
+    !is_source_build() && !RECOVERY_FAILED.load(Ordering::SeqCst)
+        && read_trial().is_some_and(|t| t.to == current_version())
 }
 
 /// The new version works: forget how to undo the update and delete the old
 /// files. Does nothing in an older copy that is quitting for an update.
 pub fn trial_passed() {
     if on_trial() {
-        let _ = std::fs::remove_file(trial_path());
+        let Some(trial) = read_trial() else { return };
+        if trial.to != current_version() || std::fs::remove_file(trial_path()).is_err() {
+            return;
+        }
+        discard_backups(&trial.files);
         paths::log(format!("update: Raven {} works; removing the previous version", current_version()));
         clean_up();
     }
@@ -611,24 +667,12 @@ pub fn relaunch(hidden: bool) -> Result<()> {
     Ok(())
 }
 
-/// After starting: delete the files the last install moved aside, and any
-/// download that's no longer newer than this copy.
+/// Clear downloads that are no longer newer than this copy.
 pub fn clean_up() {
-    // An update on trial keeps the old files, to go back to if it fails.
-    if trial_path().exists() {
+    if is_source_build() || trial_path().exists() {
         return;
     }
-    // Only the folders a release has (raven.exe might sit in a big folder
-    // such as Downloads, so don't walk everything under it).
-    let exe = paths::exe_dir();
-    for dir in [exe.clone(), exe.join("bin"), exe.join("licenses")] {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            if e.file_name().to_string_lossy().contains(OLD_SUFFIX) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
+    // Only trial_passed and rollback remove individually recorded backups.
     if staged().is_none() {
         let _ = std::fs::remove_dir_all(update_dir());
     }
@@ -649,7 +693,34 @@ fn idle_time() -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::is_newer;
+    use super::*;
+
+    #[test]
+    fn source_builds_and_rollback_are_isolated() {
+        assert!(is_build_dir(Path::new(r"D:\Raven\target\release")));
+        assert!(!is_build_dir(Path::new(r"D:\Raven\release")));
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("raven.exe");
+        let sentinel = tmp.path().join("raven.exe.raven-old");
+        std::fs::write(&dest, b"before").unwrap();
+        std::fs::write(&sentinel, b"unrelated").unwrap();
+        let backup = move_aside(&dest).unwrap();
+        std::fs::write(&dest, b"after").unwrap();
+        let files = [(dest.clone(), Some(backup.clone()))];
+        let missing = (tmp.path().join("another"), Some(tmp.path().join("missing")));
+        assert!(restore_files(&[missing, files[0].clone()]).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"after");
+        assert!(backup.exists());
+        let added = tmp.path().join("new.txt");
+        let install = [files[0].clone(), (added.clone(), Some(backup.clone()))];
+        assert!(replace_files(&install, |_| anyhow::bail!("trial record failed")).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"after");
+        assert!(!added.exists());
+        restore_files(&files).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"before");
+        discard_backups(&files);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");
+    }
 
     #[test]
     fn versions() {

@@ -17,7 +17,7 @@
   "triggers": { "crons": ["17 * * * *"] },
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "raven-clips" }],
   // Upload keys: "key:<sha256 of the key>" -> the person's name. Managed with keys.ps1.
-  // Also "life:<clip id>": clips someone chose to keep (or let expire again).
+  // Legacy "life:<clip id>" settings are still read. New changes live in R2.
   // The id comes from: npx wrangler kv namespace create raven-upload-keys
   "kv_namespaces": [{ "binding": "KEYS", "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID" }],
   "vars": {

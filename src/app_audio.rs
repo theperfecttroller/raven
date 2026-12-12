@@ -1067,7 +1067,7 @@ mod tests {
                     continue;
                 }
                 let err = r.err.iter().rev().find(|(f, _)| *f <= at).map_or(0, |(_, e)| *e);
-                let qpc = 1_000_000_000u64 + ((at as i64 + err) * 10_000_000 / SECOND) as u64;
+                let qpc = u64::try_from(1_000_000_000i64 + (at as i64 + err) * 10_000_000 / SECOND).unwrap();
                 let samples: Vec<f32> = r.sound[at..at + 480].iter().flat_map(|s| [s[0], s[1]]).collect();
                 let packet = Packet { qpc, flags: 0, samples };
                 match r.id {

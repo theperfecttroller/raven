@@ -197,6 +197,9 @@ impl Settings {
                 if settings.separate_discord.take() == Some(false) {
                     settings.own_track_apps.retain(|a| a != "discord");
                 }
+                if let Ok(dir) = std::path::absolute(&settings.clips_dir) {
+                    settings.clips_dir = dir;
+                }
                 settings
             }
             Err(e) => {

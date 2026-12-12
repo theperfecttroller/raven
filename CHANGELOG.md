@@ -4,6 +4,18 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.11.0
+
+- **Save all screens** keeps each recording separate, even when two screens show the same app. Restarting recording while a save finishes keeps its replay buffer available.
+- **More accurate replays.** Raven trims extra footage at the start and keeps delayed app audio through the end, including sounds that begin just before you press the hotkey.
+- **New clips get a minute of protection** from automatic cleanup. Raven warns you if the library is still over its limit.
+- Your favorites, albums and links stay in the library when a drive is disconnected. You can retry a failed restore after reconnecting it.
+- **Medal originals stay in place.** Removing a linked clip only removes it from Raven. Save a copy to edit it.
+- **Safer editing.** Raven checks the export and keeps a backup while replacing an original. If a save fails, you can continue seeking in the player.
+- **Sharing after an edit.** The old link still shows the earlier version. You can delete that upload and share the edit with a new link. Reopening a clip shows the result of a background upload.
+- Leaving Settings cancels hotkey assignment. Long clips with many keyframes use less memory while seeking.
+- Fixed saves to relative folders and improved update recovery. Uninstall and cleanup leave unrelated files in shared folders alone.
+
 ## 0.10.8
 
 - **Fixed: trimmed clips came out minutes long, in slow motion.** Since 0.10.3, trimming a clip could stretch its video to several times its length while the sound stayed normal. Trims come out right again, and Raven now checks the length of each one.

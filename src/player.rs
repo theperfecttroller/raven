@@ -327,6 +327,39 @@ pub struct ScrubCache {
     child: Mutex<Option<Child>>,
 }
 
+// All cached frames have the same dimensions. Thin the whole timeline
+// whenever it fills, then sample at half the previous rate.
+fn cache_frame(frames: &mut Vec<VideoFrame>, stride: &mut usize, index: usize, limit: usize, frame: VideoFrame) {
+    if !index.is_multiple_of(*stride) {
+        return;
+    }
+    if frames.len() >= limit {
+        let mut i = 0;
+        frames.retain(|_| {
+            i += 1;
+            i % 2 == 1
+        });
+        *stride = stride.saturating_mul(2);
+    }
+    if index.is_multiple_of(*stride) && frames.len() < limit {
+        frames.push(frame);
+    }
+}
+
+#[test]
+fn scrub_cache_thins_dense_keyframes_across_whole_timeline() {
+    let mut frames = Vec::new();
+    let mut stride = 1;
+    for i in 0..1800 {
+        cache_frame(&mut frames, &mut stride, i, 109, VideoFrame {
+            pts: i as f64, width: 1, height: 1, data: vec![0; 4],
+        });
+        assert!(frames.len() <= 109);
+    }
+    assert_eq!(frames[0].pts, 0.0);
+    assert!(frames.last().unwrap().pts >= 1750.0);
+}
+
 impl ScrubCache {
     /// Start decoding. `size` is the preview size; the cache is scaled down so
     /// it stays within a fixed memory budget however long the clip is.
@@ -375,14 +408,17 @@ impl ScrubCache {
         let stop = cache.stop.clone();
         std::thread::spawn(move || {
             let len = (w * h * 4) as usize;
-            loop {
+            let limit = BUDGET_BYTES as usize / len;
+            let mut stride = 1;
+            for index in 0.. {
                 let mut buf = vec![0u8; len];
                 if stop.load(Ordering::SeqCst) || stdout.read_exact(&mut buf).is_err() {
                     break;
                 }
                 let Ok(pts) = pts_rx.recv() else { break };
                 let Some(cache) = weak.upgrade() else { break };
-                cache.frames.lock().push(VideoFrame { pts, width: w, height: h, data: buf });
+                cache_frame(&mut cache.frames.lock(), &mut stride, index, limit,
+                    VideoFrame { pts, width: w, height: h, data: buf });
             }
             if let Some(cache) = weak.upgrade() {
                 if let Some(mut child) = cache.child.lock().take() {

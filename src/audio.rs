@@ -46,6 +46,9 @@ pub struct Source {
     /// When this source last delivered something audible (ms since the Unix
     /// epoch; 0 = never).
     last_sound_ms: AtomicU64,
+    // The mixer may already have pushed post-hotkey audio when a save
+    // selects tracks. Preserve recent timestamps and one older observation.
+    activity: Mutex<VecDeque<u64>>,
 }
 
 /// Below this a sample counts as silence (about -80 dB).
@@ -69,6 +72,7 @@ impl Source {
             subscribers: Mutex::new(Vec::new()),
             stop: Arc::new(AtomicBool::new(false)),
             last_sound_ms: AtomicU64::new(0),
+            activity: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -86,9 +90,28 @@ impl Source {
         last != 0 && now_ms().saturating_sub(last) <= d.as_millis() as u64
     }
 
+    pub(crate) fn heard_between(&self, end: std::time::SystemTime, window: Duration) -> bool {
+        let end = end.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let start = end.saturating_sub(window.as_millis() as u64);
+        self.activity.lock().iter().rev().any(|ms| (start..=end).contains(ms))
+    }
+
     pub(crate) fn push(&self, data: &[f32]) {
         if data.iter().any(|x| x.abs() > AUDIBLE) {
-            self.last_sound_ms.store(now_ms(), Ordering::Relaxed);
+            let now = now_ms();
+            self.last_sound_ms.store(now, Ordering::Relaxed);
+            if matches!(self.kind, SourceKind::App | SourceKind::SystemApp) {
+                let mut times = self.activity.lock();
+                if times.back().is_some_and(|t| *t > now) {
+                    times.clear();
+                }
+                while times.get(1).is_some_and(|t| now.saturating_sub(*t) > 5000) {
+                    times.pop_front();
+                }
+                if times.back() != Some(&now) {
+                    times.push_back(now);
+                }
+            }
         }
         let max = (self.sample_rate as usize) * self.channels as usize; // 1 s cap
         for q in self.subscribers.lock().iter() {
@@ -168,6 +191,7 @@ pub fn open_source(kind: SourceKind, mic_name: Option<&str>) -> Option<Arc<Sourc
                 subscribers: Mutex::new(Vec::new()),
                 stop: Arc::new(AtomicBool::new(false)),
                 last_sound_ms: AtomicU64::new(0),
+                activity: Mutex::new(VecDeque::new()),
             });
             let stop = source.stop.clone();
             let weak = Arc::downgrade(&source);
