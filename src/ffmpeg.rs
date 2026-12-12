@@ -882,25 +882,40 @@ fn quick_trim(
 mod tests {
     use super::*;
 
-    /// Without admin rights too, on an ffmpeg that opens the GPU the way a
-    /// recording does. A PC without a GPU (CI) has nothing to raise. Skipped
-    /// where ffmpeg isn't installed (GitHub's build machine).
+    /// Check CPU priority everywhere FFmpeg runs. Hosted Windows runners may
+    /// have no D3D11 device, in which case FFmpeg exits during device setup.
     #[test]
     fn boosts_a_recording() {
-        let started = command(&paths::ffmpeg())
-            .args(["-v", "error", "-init_hw_device", "d3d11va=dx:0", "-re", "-f", "lavfi"])
+        if !available() {
+            assert!(std::env::var_os("RAVEN_REQUIRE_FFMPEG").is_none(), "FFmpeg is required");
+            return;
+        }
+        let device = ["-init_hw_device", "d3d11va=dx:0"];
+        let probe = ffmpeg().args(["-v", "error"]).args(device)
+            .args(["-f", "lavfi", "-i", "color=size=320x240", "-frames:v", "1", "-f", "null", "-"])
+            .output().unwrap();
+        let has_device = probe.status.success();
+        let mut cmd = ffmpeg();
+        if has_device {
+            cmd.args(device);
+        } else {
+            eprintln!("D3D11 unavailable, checking CPU priority only: {}", String::from_utf8_lossy(&probe.stderr));
+        }
+        let mut child = cmd.args(["-v", "error", "-re", "-f", "lavfi"])
             .args(["-i", "testsrc=size=320x240:rate=30:duration=4", "-f", "null", "-"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
-        let Ok(mut child) = started else { return };
+            .spawn().unwrap();
         boost_priority(&child, "test");
         let class = unsafe { windows::Win32::System::Threading::GetPriorityClass(HANDLE(child.as_raw_handle())) };
-        let gpu = raise_gpu_priority(child.id());
-        println!("{gpu}");
+        let gpu = has_device.then(|| raise_gpu_priority(child.id()));
         let _ = child.kill();
+        let _ = child.wait();
         assert_eq!(class, windows::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS.0);
-        assert!(gpu == "GPU priority high" || gpu.contains("never used the GPU"), "{gpu}");
+        if let Some(gpu) = gpu {
+            println!("{gpu}");
+            assert!(gpu == "GPU priority high" || gpu.contains("never used the GPU"), "{gpu}");
+        }
     }
 
     #[test]
