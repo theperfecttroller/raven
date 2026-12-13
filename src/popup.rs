@@ -16,11 +16,11 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
+use crate::config::{PopupCorner, PopupSettings};
 use crate::monitors::Monitor;
 use crate::paths;
 
 const FADE_IN: Duration = Duration::from_millis(140);
-const SHOWN: Duration = Duration::from_millis(2400);
 const FADE_OUT: Duration = Duration::from_millis(260);
 
 /// The popup each screen (device name) is showing. A newer one takes over.
@@ -30,8 +30,8 @@ fn is_current(screen: &str, id: u64) -> bool {
     CURRENT.lock().as_ref().and_then(|c| c.get(screen)) == Some(&id)
 }
 
-/// Show a popup in the top right corner of `monitor` for a few seconds (async).
-pub fn show(monitor: &Monitor, title: &str, detail: &str, ok: bool) {
+/// Show a capture-excluded popup on the affected screen.
+pub fn show(monitor: &Monitor, title: &str, detail: &str, ok: bool, prefs: PopupSettings) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let screen = monitor.device_name.clone();
@@ -39,9 +39,9 @@ pub fn show(monitor: &Monitor, title: &str, detail: &str, ok: bool) {
     let (rect, hmonitor) = (monitor.rect, monitor.hmonitor);
     let (title, detail) = (title.to_string(), detail.to_string());
     let _ = std::thread::Builder::new().name("raven-popup".into()).spawn(move || {
-        let scale = scale_of(hmonitor);
+        let scale = scale_of(hmonitor) * prefs.percent.clamp(85, 125) as f32 / 100.0;
         let Some(card) = Card::draw(&title, &detail, ok, scale) else { return };
-        if let Err(e) = run(&card, rect, scale, true, || is_current(&screen, id)) {
+        if let Err(e) = run(&card, rect, scale, prefs, true, || is_current(&screen, id)) {
             paths::log(format!("clip popup: {e}"));
         }
     });
@@ -54,8 +54,17 @@ fn scale_of(hmonitor: u64) -> f32 {
     if ok && x > 0 { x as f32 / 96.0 } else { 1.0 }
 }
 
+fn placement(screen: RECT, size: SIZE, scale: f32, corner: PopupCorner) -> (i32, i32, f32) {
+    let margin = (20.0 * scale).round() as i32;
+    let left = matches!(corner, PopupCorner::TopLeft | PopupCorner::BottomLeft);
+    let top = matches!(corner, PopupCorner::TopLeft | PopupCorner::TopRight);
+    let x = if left { screen.left + margin } else { screen.right - size.cx - margin };
+    let y = if top { screen.top + margin } else { screen.bottom - size.cy - margin };
+    (x, y, if left { -14.0 * scale } else { 14.0 * scale })
+}
+
 /// Show `card` until its time is up or `keep_going` says no.
-fn run(card: &Card, screen: RECT, scale: f32, hide_from_capture: bool, keep_going: impl Fn() -> bool) -> windows::core::Result<()> {
+fn run(card: &Card, screen: RECT, scale: f32, prefs: PopupSettings, hide_from_capture: bool, keep_going: impl Fn() -> bool) -> windows::core::Result<()> {
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
@@ -64,8 +73,7 @@ fn run(card: &Card, screen: RECT, scale: f32, hide_from_capture: bool, keep_goin
         let class = w!("RavenClipPopup");
         // Fails if an earlier popup already registered it, which is fine.
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class, ..Default::default() });
-        let margin = (20.0 * scale).round() as i32;
-        let (x, y) = (screen.right - card.size.cx - margin, screen.top + margin);
+        let (x, y, slide) = placement(screen, card.size, scale, prefs.corner);
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class,
@@ -96,18 +104,18 @@ fn run(card: &Card, screen: RECT, scale: f32, hide_from_capture: bool, keep_goin
         }
 
         let started = Instant::now();
-        let total = FADE_IN + SHOWN + FADE_OUT;
-        let slide = 14.0 * scale;
+        let hold = Duration::from_millis(prefs.duration_ms.clamp(1000, 6000) as u64);
+        let total = FADE_IN + hold + FADE_OUT;
         let mut drawn = None;
         while started.elapsed() < total && keep_going() {
             let t = started.elapsed();
             let shown = if t < FADE_IN {
                 t.as_secs_f32() / FADE_IN.as_secs_f32()
             } else {
-                ((total - t).as_secs_f32() / FADE_OUT.as_secs_f32()).min(1.0)
+                (total.saturating_sub(t).as_secs_f32() / FADE_OUT.as_secs_f32()).min(1.0)
             };
             let eased = 1.0 - (1.0 - shown).powi(3);
-            // Slides in from the right; fades out in place.
+            // Slides in from the chosen side; fades out in place.
             let dx = if t < FADE_IN { (slide * (1.0 - eased)) as i32 } else { 0 };
             let frame = (dx, (eased * 255.0) as u8);
             if drawn != Some(frame) {
@@ -137,7 +145,7 @@ fn run(card: &Card, screen: RECT, scale: f32, hide_from_capture: bool, keep_goin
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&msg);
             }
-            let fading = t < FADE_IN || t >= FADE_IN + SHOWN;
+            let fading = t < FADE_IN || t >= FADE_IN + hold;
             std::thread::sleep(Duration::from_millis(if fading { 12 } else { 40 }));
         }
     }
@@ -165,7 +173,9 @@ impl Drop for Card {
 impl Card {
     fn draw(title: &str, detail: &str, ok: bool, scale: f32) -> Option<Self> {
         let px = |v: f32| (v * scale).round() as i32;
-        let (pad, icon, gap) = (px(14.0), px(30.0), px(12.0));
+        let (pad, icon, gap) = (px(16.0), px(32.0), px(12.0));
+        let title = format!("Raven  ·  {title}");
+        let logo = crate::icon_art::icon_rgba(icon as u32);
         let (title_h, detail_h) = (px(20.0), px(17.0));
         let height = px(64.0);
         unsafe {
@@ -175,8 +185,9 @@ impl Card {
             }
             let title_font = font(px(15.0), 600);
             let detail_font = font(px(12.5), 400);
-            let text_w = measure(dc, title_font, title).max(measure(dc, detail_font, detail)).clamp(px(130.0), px(300.0));
-            let size = SIZE { cx: pad + icon + gap + text_w + px(18.0), cy: height };
+            let content = measure(dc, title_font, &title).max(measure(dc, detail_font, detail));
+            let text_w = (content + px(2.0)).clamp(px(180.0), px(300.0));
+            let size = SIZE { cx: pad + icon + gap + text_w + pad, cy: height };
 
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -199,12 +210,12 @@ impl Card {
             SelectObject(dc, bitmap.into());
 
             // GDI can't draw text with transparency, so the text goes in first,
-            // white (title) and green (detail) on black; how bright a pixel
+            // red (title) and green (detail) on black; how bright a pixel
             // came out is then how much of the text colour it gets.
             SetBkMode(dc, TRANSPARENT);
             let left = pad + icon + gap;
             let top = (height - title_h - detail_h - px(1.0)) / 2;
-            text(dc, title_font, title, 0x0000FF, RECT { left, top, right: left + text_w, bottom: top + title_h });
+            text(dc, title_font, &title, 0x0000FF, RECT { left, top, right: left + text_w, bottom: top + title_h });
             let top = top + title_h + px(1.0);
             text(dc, detail_font, detail, 0x00FF00, RECT { left, top, right: left + text_w, bottom: top + detail_h });
             let _ = GdiFlush();
@@ -214,37 +225,36 @@ impl Card {
 
             let pixels = std::slice::from_raw_parts_mut(card.bits, (size.cx * size.cy * 4) as usize);
             let (w, h) = (size.cx as f32, size.cy as f32);
-            let (cx, cy, r) = (pad as f32 + icon as f32 / 2.0, h / 2.0, icon as f32 / 2.0);
-            let badge = if ok { [0x30, 0xa4, 0x6c] } else { [0xe5, 0x48, 0x4d] };
-            let u = r / 15.0;
-            // A check mark or a cross, around the badge's middle.
-            let strokes: &[[f32; 4]] =
-                if ok { &[[-6.0, 0.5, -1.8, 4.7], [-1.8, 4.7, 6.2, -4.2]] } else { &[[-4.5, -4.5, 4.5, 4.5], [-4.5, 4.5, 4.5, -4.5]] };
+            // Mirror GPUI Kit's dark popover, border, foreground and muted text.
+            let title_color = if ok { [0xfa; 3] } else { [0xf8, 0x71, 0x71] };
             for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
                 let x = (i as i32 % size.cx) as f32 + 0.5;
                 let y = (i as i32 / size.cx) as f32 + 0.5;
                 let (detail_cov, title_cov) = (p[1] as f32 / 255.0, p[2] as f32 / 255.0);
                 // Distance inside the rounded card.
-                let radius = 12.0 * scale;
+                let radius = 8.0 * scale;
                 let qx = (x - w / 2.0).abs() - (w / 2.0 - radius);
                 let qy = (y - h / 2.0).abs() - (h / 2.0 - radius);
                 let edge = radius - (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0));
                 let card_cov = (edge + 0.5).clamp(0.0, 1.0);
                 let border = (scale.max(1.0) - edge + 0.5).clamp(0.0, 1.0);
 
-                let mut c = [0x1cu8, 0x1b, 0x22].map(f32::from);
+                let mut c = [0x0au8; 3].map(f32::from);
                 let mut over = |color: [u8; 3], a: f32| {
                     for (c, n) in c.iter_mut().zip(color) {
                         *c += (n as f32 - *c) * a;
                     }
                 };
-                over([0xff; 3], border * 0.14);
-                over(badge, (r - (x - cx).hypot(y - cy) + 0.5).clamp(0.0, 1.0));
-                let stroke = strokes.iter().map(|s| to_segment((x - cx) / u, (y - cy) / u, *s)).fold(f32::MAX, f32::min);
-                over([0xff; 3], ((1.35 - stroke) * u + 0.5).clamp(0.0, 1.0));
-                over([0xf4, 0xf4, 0xf6], title_cov);
-                over([0xa9, 0xa7, 0xb4], detail_cov);
-                let alpha = card_cov * 0.96;
+                over([0x26; 3], border);
+                let ix = i as i32 % size.cx - pad;
+                let iy = i as i32 / size.cx - (height - icon) / 2;
+                if (0..icon).contains(&ix) && (0..icon).contains(&iy) {
+                    let j = ((iy * icon + ix) * 4) as usize;
+                    over([logo[j], logo[j + 1], logo[j + 2]], logo[j + 3] as f32 / 255.0);
+                }
+                over(title_color, title_cov);
+                over([0xa3; 3], detail_cov);
+                let alpha = card_cov;
                 p[0] = (c[2] * alpha).round() as u8;
                 p[1] = (c[1] * alpha).round() as u8;
                 p[2] = (c[0] * alpha).round() as u8;
@@ -253,13 +263,6 @@ impl Card {
             Some(card)
         }
     }
-}
-
-/// Distance from a point to the line from (x1, y1) to (x2, y2).
-fn to_segment(x: f32, y: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
-    let (dx, dy) = (x2 - x1, y2 - y1);
-    let t = (((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-    (x - x1 - t * dx).hypot(y - y1 - t * dy)
 }
 
 unsafe fn font(height: i32, weight: i32) -> HFONT {
@@ -286,12 +289,13 @@ unsafe fn font(height: i32, weight: i32) -> HFONT {
 const TEXT_FLAGS: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0);
 
 unsafe fn measure(dc: HDC, font: HFONT, s: &str) -> i32 {
-    let mut r = RECT::default();
+    // Measure the full line before applying DrawText's ellipsis at the width cap.
+    let mut size = SIZE::default();
     unsafe {
         SelectObject(dc, font.into());
-        DrawTextW(dc, &mut utf16(s), &mut r, TEXT_FLAGS | DT_CALCRECT);
+        let _ = GetTextExtentPoint32W(dc, &utf16(s), &mut size);
     }
-    r.right
+    size.cx
 }
 
 unsafe fn text(dc: HDC, font: HFONT, s: &str, color: u32, mut at: RECT) {
@@ -315,6 +319,38 @@ mod tests {
     }
 
     #[test]
+    fn positions_on_offset_monitor() {
+        let screen = RECT { left: -1920, top: -100, right: 0, bottom: 980 };
+        let pos = |corner| placement(screen, SIZE { cx: 320, cy: 80 }, 1.25, corner);
+        assert_eq!(pos(PopupCorner::TopLeft), (-1895, -75, -17.5));
+        assert_eq!(pos(PopupCorner::TopRight), (-345, -75, 17.5));
+        assert_eq!(pos(PopupCorner::BottomLeft), (-1895, 875, -17.5));
+        assert_eq!(pos(PopupCorner::BottomRight), (-345, 875, 17.5));
+    }
+
+    #[test]
+    fn raven_logo_and_failure_title_scale_with_display() {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            for ok in [true, false] {
+                let (title, detail) = if ok {
+                    ("Clip saved", "Counter-Strike 2 · 30 s")
+                } else {
+                    ("No clip saved", "Recording is paused.")
+                };
+                let card = Card::draw(title, detail, ok, scale).unwrap();
+                let w = card.size.cx as usize;
+                let mid = card.size.cy as usize / 2;
+                let center = (mid * w + mid) * 4;
+                assert_eq!(&pixels(&card)[center..center + 4], &[0x4d, 0x48, 0xe5, 255]);
+                let title_pixels = pixels(&card).chunks_exact(w * 4).take(mid)
+                    .flat_map(|row| row[(card.size.cy as usize * 4)..].chunks_exact(4));
+                let red = title_pixels.filter(|p| p[2] > 160 && p[1] < 130).count();
+                assert_eq!(red > 20, !ok);
+            }
+        }
+    }
+
+    #[test]
     fn draws_a_card() {
         let card = Card::draw("Clip saved", "Counter-Strike 2 · 30 s", true, 1.0).unwrap();
         let px = pixels(&card);
@@ -328,6 +364,7 @@ mod tests {
 
         // A long name is cut off instead of stretching the popup.
         let long = Card::draw("Clip saved", &"A very long game name ".repeat(20), true, 1.0).unwrap();
+        assert!(long.size.cx > card.size.cx);
         assert!(long.size.cx < 400);
     }
 
@@ -352,25 +389,33 @@ mod tests {
                     .status()
                     .unwrap()
             });
-            run(&card, monitor.rect, scale, hidden, || true).unwrap();
+            run(&card, monitor.rect, scale, PopupSettings::default(), hidden, || true).unwrap();
             assert!(grabber.join().unwrap().success());
             (path, size)
         };
         let (seen, size) = grab("popup-seen.png", false);
         let (hidden, _) = grab("popup-hidden.png", true);
-        // Is the badge's green where the popup is?
-        let green = |path: &std::path::Path| {
+        // Check just the record dot, so red pixels elsewhere don't count.
+        let dot = |path: &std::path::Path| {
             let margin = (20.0 * scale).round() as i32;
-            let crop = format!("crop={}:{}:{}:{margin},format=rgb24", size.cx, size.cy, monitor.width() - size.cx - margin);
+            let side = (8.0 * scale).round() as i32;
+            let inset = (size.cy - side) / 2;
+            let x = monitor.width() - size.cx - margin + inset;
+            let y = margin + inset;
+            let crop = format!("crop={side}:{side}:{x}:{y},format=rgb24");
             let out = std::process::Command::new(crate::paths::ffmpeg())
                 .args(["-loglevel", "error", "-i"])
                 .arg(path)
                 .args(["-vf", &crop, "-f", "rawvideo", "-"])
                 .output()
                 .unwrap();
-            out.stdout.chunks_exact(3).filter(|p| p[0].abs_diff(0x30) < 12 && p[1].abs_diff(0xa4) < 12 && p[2].abs_diff(0x6c) < 12).count()
+            assert!(out.status.success());
+            let matches = out.stdout.chunks_exact(3).filter(|p| {
+                p[0].abs_diff(0xe5) < 12 && p[1].abs_diff(0x48) < 12 && p[2].abs_diff(0x4d) < 12
+            }).count();
+            matches as f32 / (side * side) as f32
         };
-        assert!(green(&seen) > 100, "the popup shows on screen");
-        assert_eq!(green(&hidden), 0, "and isn't recorded");
+        assert!(dot(&seen) > 0.8, "the popup shows on screen");
+        assert!(dot(&hidden) < 0.2, "and isn't recorded");
     }
 }

@@ -103,6 +103,61 @@ pub enum RecStatus {
     Paused,
 }
 
+// The rolling CSV is republished when FFmpeg closes a video segment. Watching
+// this small file works on still desktops and avoids scanning every .ts file.
+// Count consecutive observations rather than time asleep across suspend.
+#[derive(Default)]
+struct BufferHealth {
+    last_index: Option<SystemTime>,
+    last: Option<SystemTime>,
+    missed: u32,
+}
+
+#[derive(Debug, PartialEq)]
+enum Progress { Waiting, FirstSegment, Stalled }
+
+impl BufferHealth {
+    fn poll(&mut self, index: &Path) -> Progress {
+        let mut stamp = std::fs::metadata(index).ok().filter(|m| m.len() > 0)
+            .and_then(|m| m.modified().ok());
+        // A locked or missing CSV needn't stop capture. Every five missed polls
+        // check for closed segments, excluding the newest (possibly open) one.
+        if stamp.is_some() && stamp != self.last_index {
+            self.last_index = stamp;
+            return self.observe(stamp);
+        }
+        stamp = None;
+        if self.missed % 5 == 4 {
+            if let Some(dir) = index.parent().and_then(|p| std::fs::read_dir(p).ok()) {
+                let mut times: Vec<_> = dir.flatten()
+                    .filter(|e| e.path().extension().is_some_and(|ext| ext == "ts"))
+                    .filter_map(|e| e.metadata().ok().filter(|m| m.len() > 0)?.modified().ok())
+                    .collect();
+                times.sort_unstable();
+                if let Some(&t) = times.iter().rev().nth(1) {
+                    if self.last.is_none_or(|last| t > last) {
+                        stamp = Some(t);
+                    }
+                }
+            }
+        }
+        self.observe(stamp)
+    }
+
+    fn observe(&mut self, stamp: Option<SystemTime>) -> Progress {
+        if stamp.is_some() && stamp != self.last {
+            let first = self.last.is_none();
+            self.last = stamp;
+            self.missed = 0;
+            return if first { Progress::FirstSegment } else { Progress::Waiting };
+        }
+        self.missed += 1;
+        // Poll once per second. Allow extra time for the GPU and audio to start.
+        let limit = if self.last.is_none() { 30 } else { 15 };
+        if self.missed >= limit { Progress::Stalled } else { Progress::Waiting }
+    }
+}
+
 // The marker is exclusively open until both FFmpeg and all saves finish.
 // After an abrupt exit, only Raven's numbered segments in a marked buffer
 // may be reclaimed. Never sweep other files under a shared .buffer folder.
@@ -363,7 +418,7 @@ impl Capture {
                 let _ = self.events.send(AppEvent::ClipFailed(msg.into()));
                 if inner.settings.popup_on_clip {
                     let clipped = inner.monitors.iter().filter(|m| only.map_or(m.primary, |d| m.device_name == d));
-                    clipped.for_each(|m| popup::show(m, "No clip saved", msg, false));
+                    clipped.for_each(|m| popup::show(m, "No clip saved", msg, false, inner.settings.popup));
                 }
                 return;
             }
@@ -412,7 +467,7 @@ impl Capture {
                         if settings.popup_on_clip {
                             let clip = library.lock().clip(id);
                             let detail = clip.map(|c| format!("{} · {:.0} s", c.app, c.duration)).unwrap_or_default();
-                            popup::show(&monitor, "Clip saved", &detail, true);
+                            popup::show(&monitor, "Clip saved", &detail, true, settings.popup);
                         }
                         let _ = events.send(AppEvent::ClipSaved(id));
                         drop(settle);
@@ -428,7 +483,7 @@ impl Capture {
                     }
                     Err(e) => {
                         if settings.popup_on_clip {
-                            popup::show(&monitor, "No clip saved", &e.to_string(), false);
+                            popup::show(&monitor, "No clip saved", &e.to_string(), false, settings.popup);
                         }
                         let _ = events.send(AppEvent::ClipFailed(e.to_string()));
                         drop(settle);
@@ -683,9 +738,10 @@ fn spawn_recorder_thread(
                 };
                 // Track indexes must match the pipes that actually opened.
                 replay.sources = feeds.iter().map(|(_, source)| source.clone()).collect();
+                let index = replay.dir.path().join(ffmpeg::SEGMENT_TIMES);
                 *buffer.lock() = Some(Arc::new(replay));
-                *status.lock() = RecStatus::Recording;
-                let _ = events.send(AppEvent::StatusChanged);
+                let mut health = BufferHealth::default();
+                let mut next_check = Instant::now() + Duration::from_secs(1);
                 let started = std::time::Instant::now();
                 let mut retry_now = false;
                 loop {
@@ -747,11 +803,32 @@ fn spawn_recorder_thread(
                         let _ = events.send(AppEvent::StatusChanged);
                         break;
                     }
+                    if Instant::now() >= next_check {
+                        next_check = Instant::now() + Duration::from_secs(1);
+                        match health.poll(&index) {
+                            Progress::FirstSegment => {
+                                *status.lock() = RecStatus::Recording;
+                                let _ = events.send(AppEvent::StatusChanged);
+                            }
+                            Progress::Stalled => {
+                                let message = format!("No new replay segments for {}s. Retrying…", health.missed);
+                                paths::log(format!("[{tag}] {message}"));
+                                *status.lock() = RecStatus::Error(message);
+                                let _ = events.send(AppEvent::StatusChanged);
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
+                            Progress::Waiting => {}
+                        }
+                    }
                     std::thread::sleep(Duration::from_millis(250));
                 }
                 buffer.lock().take();
                 drop(feeds);
                 if retry_now {
+                    *status.lock() = RecStatus::Starting;
+                    let _ = events.send(AppEvent::StatusChanged);
                     continue;
                 }
                 // Back off if it keeps failing quickly (e.g. monitor unplugged).
@@ -772,6 +849,43 @@ fn spawn_recorder_thread(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn health_allows_startup_then_requires_new_segments() {
+        use super::*;
+        let mut check = BufferHealth::default();
+        let stamp = SystemTime::UNIX_EPOCH;
+        for _ in 0..29 { assert_eq!(check.observe(None), Progress::Waiting); }
+        assert_eq!(check.observe(None), Progress::Stalled);
+        let mut check = BufferHealth::default();
+        assert_eq!(check.observe(Some(stamp)), Progress::FirstSegment);
+        for _ in 0..14 { assert_eq!(check.observe(Some(stamp)), Progress::Waiting); }
+        // An index replacement can briefly make the file unavailable.
+        let next = stamp + Duration::from_secs(2);
+        assert_eq!(check.observe(Some(next)), Progress::Waiting);
+        assert_eq!(check.observe(None), Progress::Waiting);
+        for _ in 0..13 { assert_eq!(check.observe(Some(next)), Progress::Waiting); }
+        assert_eq!(check.observe(Some(next)), Progress::Stalled);
+    }
+
+    #[test]
+    fn missing_index_does_not_restart_a_progressing_buffer() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join(ffmpeg::SEGMENT_TIMES);
+        let mut health = BufferHealth::default();
+        for i in 0..24 {
+            let path = dir.path().join(format!("seg_{i:03}.ts"));
+            let file = std::fs::File::create(path).unwrap();
+            file.set_len(188).unwrap();
+            file.set_modified(SystemTime::now() + Duration::from_secs(i * 2)).unwrap();
+            drop(file);
+            assert_ne!(health.poll(&index), Progress::Stalled);
+        }
+        assert!(health.last.is_some());
+        for _ in 0..20 { health.poll(&index); }
+        assert_eq!(health.poll(&index), Progress::Stalled);
+    }
+
     #[test]
     fn restart_protects_pending_saves_and_reclaims_only_abandoned_segments() {
         use super::*;

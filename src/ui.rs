@@ -22,7 +22,7 @@ use crate::app_audio;
 use crate::audio;
 use crate::changelog;
 use crate::clip_view::{ClipView, ClipViewEvent};
-use crate::config::{EncoderChoice, Quality, Resolution, Settings};
+use crate::config::{EncoderChoice, PopupCorner, Quality, Resolution, Settings};
 use crate::events::AppEvent;
 use crate::hotkey::{self, ClipTarget, HotkeyEvent};
 use crate::library::{Album, Clip, Library};
@@ -67,7 +67,12 @@ impl SortBy {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab { Recording, Audio, Storage, App, Advanced }
+
 pub struct RavenApp {
+    settings_tab: SettingsTab,
+    last_recording_alert: HashMap<String, std::time::Instant>,
     settings: Settings,
     monitors: Vec<Monitor>,
     capture: Capture,
@@ -169,6 +174,19 @@ impl RavenApp {
             }
         };
         let selects = SettingSelects {
+            popup_corner: Self::setting_select(
+                vec![(PopupCorner::TopRight, "Top right".into()), (PopupCorner::TopLeft, "Top left".into()),
+                     (PopupCorner::BottomRight, "Bottom right".into()), (PopupCorner::BottomLeft, "Bottom left".into())],
+                settings.popup.corner, false, |s, v| s.popup.corner = v, window, cx,
+            ),
+            popup_size: Self::setting_select(
+                vec![(85, "Small".into()), (100, "Medium".into()), (125, "Large".into())],
+                settings.popup.percent, false, |s, v| s.popup.percent = v, window, cx,
+            ),
+            popup_time: Self::setting_select(
+                vec![(1200, "1.2 seconds".into()), (2400, "2.4 seconds".into()), (4000, "4 seconds".into()), (6000, "6 seconds".into())],
+                settings.popup.duration_ms, false, |s, v| s.popup.duration_ms = v, window, cx,
+            ),
             clip_len: Self::setting_select(
                 [15u32, 30, 60, 90, 120, 300].map(|n| (n, clip_len_label(n))).to_vec(),
                 settings.clip_secs,
@@ -263,7 +281,7 @@ impl RavenApp {
         // Keep "Add app" up to date while Settings is open.
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                let open = this.update(cx, |this, _| this.page == Page::Settings).unwrap_or(false);
+                let open = this.update(cx, |this, _| this.page == Page::Settings && this.settings_tab == SettingsTab::Audio).unwrap_or(false);
                 if open {
                     let apps = cx.background_executor().spawn(async { app_audio::apps_with_sound() }).await;
                     if this.update_in(cx, |this, window, cx| this.set_apps_playing(apps, window, cx)).is_err() {
@@ -482,6 +500,8 @@ impl RavenApp {
             saving: Vec::new(),
             grid_saving: Vec::new(),
             albums: Vec::new(),
+            settings_tab: SettingsTab::Recording,
+            last_recording_alert: HashMap::new(),
             statuses: Vec::new(),
             page: Page::All,
             sort: SortBy::Newest,
@@ -725,7 +745,25 @@ impl RavenApp {
                 fmt_size(bytes)
             )), cx),
             AppEvent::StatusChanged => {
-                self.statuses = self.capture.statuses();
+                let statuses = self.capture.statuses();
+                for (i, (monitor, status)) in statuses.iter().enumerate() {
+                    let RecStatus::Error(_) = status else { continue };
+                    let device = &monitor.device_name;
+                    let already_failed = self.statuses.iter().any(|(m, s)| {
+                        &m.device_name == device && matches!(s, RecStatus::Error(_))
+                    });
+                    // A disconnected device can fail repeatedly while Raven retries.
+                    if already_failed || self.last_recording_alert.get(device).is_some_and(|t| t.elapsed().as_secs() < 60) {
+                        continue;
+                    }
+                    self.last_recording_alert.insert(device.clone(), std::time::Instant::now());
+                    let msg = format!("Screen {} isn’t recording. Retrying…", i + 1);
+                    window.push_notification(Notification::error(msg.clone()), cx);
+                    if self.settings.popup_on_clip {
+                        crate::popup::show(monitor, "Recording issue", &msg, false, self.settings.popup);
+                    }
+                }
+                self.statuses = statuses;
                 cx.notify();
             }
             AppEvent::Hotkey(HotkeyEvent::Captured(assignment, hk)) => {
@@ -876,7 +914,7 @@ impl RavenApp {
             let current = update::current_version();
             show_changelog(changelog::up_to(&current), "What's new in Raven".into(), window, cx);
         }));
-        let controls = h_flex().gap_1().child(whats_new).child(control);
+        let controls = h_flex().items_center().gap_2().child(whats_new).child(control);
         self.setting_row(&format!("Raven {}", update::current_version()), Some(&text), controls, cx)
             .into_any_element()
     }
@@ -904,7 +942,7 @@ impl RavenApp {
         h_flex()
             .flex_wrap()
             .gap_2()
-            .pb_3()
+            .py_3()
             .border_b_1()
             .border_color(theme.border)
             .when(apps.is_empty(), |d| {
@@ -927,7 +965,7 @@ impl RavenApp {
                     .text_sm()
                     .child(name)
                     .child(
-                        Button::new(("own-app-remove", i))
+                        button(("own-app-remove", i))
                             .icon(IconName::Close)
                             .ghost()
                             .xsmall()
@@ -1357,6 +1395,8 @@ impl RavenApp {
                                     fmt_size(free)
                                 ))
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_assignment();
+                                    this.settings_tab = SettingsTab::Storage;
                                     this.page = Page::Settings;
                                     this.detail = None;
                                     cx.notify();
@@ -1405,6 +1445,7 @@ impl RavenApp {
         let plural = if n == 1 { "" } else { "s" };
         h_flex()
             .mx_6()
+            .flex_wrap()
             .mb_3()
             .px_3()
             .py_2()
@@ -1489,7 +1530,7 @@ impl RavenApp {
         let heading = h_flex()
             .flex_1()
             .min_w_0()
-            .gap_3()
+            .gap_2()
             .items_center()
             .child(
                 v_flex()
@@ -1534,7 +1575,7 @@ impl RavenApp {
                 )))
             });
         let controls = h_flex()
-            .gap_3()
+            .gap_2()
             .items_center()
             .when(narrow, |d| d.w_full())
             .child(
@@ -1579,11 +1620,15 @@ impl RavenApp {
                             .filter(|m| m.enabled)
                             .filter_map(|m| m.hotkey.map(|h| h.display()))
                             .collect();
-                        format!("No clips yet. Press {} to save the last {} seconds.", keys.join(" / "), self.settings.clip_secs)
+                        if keys.is_empty() {
+                            "Enable a screen and assign a hotkey in Settings → Recording.".into()
+                        } else {
+                            format!("Press {} to save the last {} seconds.", keys.join(" / "), self.settings.clip_secs)
+                        }
                     } else if album_id.is_some() && self.search.read(cx).value().is_empty() {
                         "No clips in this album yet. Add one from its page, under Albums.".to_string()
                     } else {
-                        "Nothing matches.".to_string()
+                        "No matching clips".to_string()
                     }))
                     .into_any_element()
             } else {
@@ -1637,7 +1682,7 @@ impl RavenApp {
                 h_flex()
                     .px_6()
                     .pb_4()
-                    .gap_3()
+                    .gap_2()
                     .items_center()
                     .child(
                         v_flex()
@@ -1696,7 +1741,7 @@ impl RavenApp {
                         div()
                             .flex()
                             .flex_wrap()
-                            .gap_4()
+                            .gap(px(CARD_GAP))
                             .children(self.trash.clone().into_iter().map(|c| self.render_trash_card(c, cx))),
                     )
                     .into_any_element()
@@ -1715,7 +1760,7 @@ impl RavenApp {
         let confirming = self.confirm_purge == Some(id);
         v_flex()
             .id(("trash-card", id as usize))
-            .w(px(256.))
+            .w(px(CARD_W))
             .rounded_lg()
             .overflow_hidden()
             .bg(theme.secondary)
@@ -1891,8 +1936,9 @@ impl RavenApp {
                             .child(fmt_duration(clip.duration)),
                     )
                     .child(
-                        div().absolute().top_1().right_1().child(
-                            button(("fav", id as usize))
+                        div().absolute().top_1().right_1().rounded_md().bg(gpui_kit::black().opacity(0.6))
+                            .when(!fav, |d| d.opacity(0.).group_hover("clip-card", |s| s.opacity(1.)))
+                            .child(button(("fav", id as usize))
                                 .icon(if fav { IconName::StarFill } else { IconName::Star })
                                 .ghost()
                                 .xsmall()
@@ -2043,7 +2089,7 @@ impl RavenApp {
         let to_clear = target.clone();
         h_flex()
             .flex_none()
-            .gap_4()
+            .gap_2()
             .items_center()
             .child(
                 button(("hotkey", i))
@@ -2122,6 +2168,7 @@ impl RavenApp {
             .child(
                 button("clip-now-all")
                     .label("Clip now")
+                    .disabled(!self.statuses.iter().any(|(_, s)| *s == RecStatus::Recording))
                     .ghost()
                     .small()
                     .on_click(cx.listener(|this, _, _, _| this.capture.save(&ClipTarget::AllScreens))),
@@ -2134,15 +2181,34 @@ impl RavenApp {
         let theme = cx.theme().clone();
         let s = self.settings.clone();
         let encoder = self.capture.encoder().map(|e| e.label()).unwrap_or("detecting…");
-        let (lib_size, linked_size) = self.library.lock().total_size();
+        let tab = self.settings_tab;
+        let (lib_size, linked_size) = if tab == SettingsTab::Storage {
+            self.library.lock().total_size()
+        } else { (0, 0) };
         let statuses = self.statuses.clone();
 
-        let heading = |t: &str| div().pt_6().pb_1().text_base().font_bold().child(t.to_string());
+        let tabs = h_flex().flex_wrap().gap_1().pt_3().pb_2().border_b_1().border_color(theme.border)
+            .children([
+                (SettingsTab::Recording, "Recording"), (SettingsTab::Audio, "Audio"),
+                (SettingsTab::Storage, "Storage"), (SettingsTab::App, "App"),
+                (SettingsTab::Advanced, "Advanced"),
+            ].into_iter().map(|(choice, title)| {
+                button(title).label(title).small()
+                    .when(tab == choice, |b| b.primary())
+                    .when(tab != choice, |b| b.ghost())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_assignment();
+                        this.confirm_uninstall = false;
+                        this.settings_tab = choice;
+                        cx.notify();
+                    }))
+            }));
 
         let monitors = v_flex().children(self.monitors.clone().into_iter().enumerate().map(|(i, m)| {
             let ms = s.monitor(&m.device_name).cloned();
             let enabled = ms.as_ref().map(|x| x.enabled).unwrap_or(true);
             let status = statuses.iter().find(|(x, _)| x.device_name == m.device_name).map(|(_, s)| s.clone());
+            let can_clip = status == Some(RecStatus::Recording);
             let (status_text, status_color) = match status {
                 Some(RecStatus::Recording) => ("Recording".to_string(), theme.green),
                 Some(RecStatus::Starting) => ("Starting…".to_string(), theme.yellow),
@@ -2166,7 +2232,7 @@ impl RavenApp {
                         .child(div().text_xs().text_color(status_color).line_clamp(2).child(status_text)),
                 )
                 .child(self.hotkey_button(i, target.clone(), cx))
-                .child(button(("clip-now", i)).label("Clip now").ghost().small().on_click(cx.listener(
+                .child(button(("clip-now", i)).label("Clip now").disabled(!can_clip).ghost().small().on_click(cx.listener(
                     move |this, _, _, _| this.capture.save(&target),
                 )))
                 .child(switch(("mon-enabled", i)).checked(enabled).on_click(cx.listener({
@@ -2183,247 +2249,17 @@ impl RavenApp {
                 })))
         }));
 
-        div()
-            .id("settings")
+        v_flex()
             .size_full()
-            .overflow_y_scroll()
-            .child(
-                v_flex()
-                    .max_w(px(860.))
-                    .px_6()
-                    .pb_10()
-                    .child(div().text_xl().font_bold().child("Settings"))
-                    .child(heading("Screens & hotkeys"))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "Each screen keeps its own replay buffer. Its hotkey saves the last few seconds of that screen. Hotkeys still reach your game.",
-                    ))
-                    .child(monitors)
-                    .when(self.monitors.len() > 1, |d| d.child(self.render_all_screens_row(cx)))
-                    .child(self.render_short_clips(cx))
-                    .child(
-                        h_flex().pt_2().child(button("refresh-monitors").label("Re-detect screens").ghost().small().on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.monitors = monitors::enumerate();
-                                let mons = this.monitors.clone();
-                                this.update_settings(true, cx, |s| s.sync_monitors(&mons));
-                                this.capture.apply(this.settings.clone(), this.monitors.clone());
-                                cx.notify();
-                            }),
-                        )),
-                    )
-                    .child(heading("Clips"))
-                    .child(self.setting_row(
-                        "Clip length",
-                        Some("How far back each clip goes."),
-                        Self::dropdown(&self.selects.clip_len, SELECT_W),
-                        cx,
-                    ))
-                    .child(self.setting_row("Frame rate", None, Self::dropdown(&self.selects.fps, SELECT_W), cx))
-                    .child(self.setting_row("Quality", None, Self::dropdown(&self.selects.quality, SELECT_W), cx))
-                    .child(self.setting_row(
-                        "Resolution",
-                        Some("Native is cheapest: frames stay on the GPU. Downscaling copies every frame to the CPU and costs noticeably more."),
-                        Self::dropdown(&self.selects.resolution, SELECT_W),
-                        cx,
-                    ))
-                    .child(self.setting_row(
-                        "Show mouse cursor",
-                        None,
-                        switch("cursor").checked(s.draw_mouse).on_click(cx.listener(|this, v: &bool, _, cx| {
-                            let v = *v;
-                            this.update_settings(true, cx, |s| s.draw_mouse = v)
-                        })),
-                        cx,
-                    ))
-                    .child(heading("Audio"))
-                    .child(self.setting_row(
-                        "Record system audio",
-                        Some("Saved as its own track."),
-                        switch("sysaudio").checked(s.record_system_audio).on_click(cx.listener(|this, v: &bool, _, cx| {
-                            let v = *v;
-                            this.update_settings(true, cx, |s| s.record_system_audio = v)
-                        })),
-                        cx,
-                    ))
-                    .when(s.record_system_audio, |d| {
-                        d.child(self.setting_row(
-                            "Split System by app",
-                            Some("Each app playing sound gets its own track inside System (up to 6), so you can turn one down in the clip editor. Windows sounds and any further apps stay in System \u{b7} Other."),
-                            switch("split-system").checked(s.split_system).on_click(cx.listener(|this, v: &bool, _, cx| {
-                                let v = *v;
-                                this.update_settings(true, cx, |s| s.split_system = v)
-                            })),
-                            cx,
-                        ))
-                        .child(self.setting_row(
-                            "Apps on their own track",
-                            Some("Kept out of System from the moment they start, with a track of their own. Clips only get an app's track if it made a sound. Add an app while it's playing sound."),
-                            div()
-                                .w(px(200.))
-                                .flex_none()
-                                .child(Select::new(&self.app_select).small().placeholder("Add app").menu_width(px(240.)).empty(|_, cx: &App| {
-                                    div().p_2().text_xs().text_color(cx.theme().muted_foreground).child("No other app is playing sound right now.")
-                                })),
-                            cx,
-                        ))
-                        .child(self.render_own_track_apps(cx))
-                    })
-                    .child(self.setting_row(
-                        "Record microphone",
-                        Some("Saved as a separate track, so you can mute it later."),
-                        switch("mic").checked(s.record_mic).on_click(cx.listener(|this, v: &bool, _, cx| {
-                            let v = *v;
-                            this.update_settings(true, cx, |s| s.record_mic = v)
-                        })),
-                        cx,
-                    ))
-                    .when(s.record_mic, |d| {
-                        d.child(self.setting_row(
-                            "Microphone",
-                            Some("Which microphone to record."),
-                            Self::dropdown(&self.mic_select, 320.),
-                            cx,
-                        ))
-                    })
-                    .child(heading("Storage"))
-                    .child(self.setting_row(
-                        "Clips folder",
-                        Some("Press Enter to apply. Clips are sorted into one folder per game."),
-                        h_flex()
-                            .gap_1()
-                            .w(px(420.))
-                            .child(div().flex_1().child(Input::new(&self.clips_dir_input).small()))
-                            .child(button("open-clips").icon(IconName::FolderOpen).ghost().small().on_click(
-                                cx.listener(|this, _, _, _| shell::open_folder(&this.settings.clips_dir)),
-                            )),
-                        cx,
-                    ))
-                    .child(self.setting_row(
-                        "Auto-cleanup",
-                        Some("When the library is over the limit, delete the oldest clips. Never deletes favorites or clips in an album."),
-                        switch("cleanup").checked(s.auto_cleanup).on_click(cx.listener(|this, v: &bool, _, cx| {
-                            let v = *v;
-                            this.update_settings(false, cx, |s| s.auto_cleanup = v)
-                        })),
-                        cx,
-                    ))
-                    .child(self.setting_row(
-                        "Library size limit (GB)",
-                        Some(&if linked_size > 0 {
-                            format!(
-                                "Library is using {}. Clips linked from Medal ({}) don't count and are never cleaned up.",
-                                fmt_size(lib_size),
-                                fmt_size(linked_size)
-                            )
-                        } else {
-                            format!("Library is using {}.", fmt_size(lib_size))
-                        }),
-                        div().w(px(120.)).child(Input::new(&self.max_gb_input).small().disabled(!s.auto_cleanup)),
-                        cx,
-                    ))
-                    .child(heading("Import"))
-                    .child(self.render_medal(cx))
-                    .child(heading("App"))
-                    .child(self.render_update_row(cx))
-                    .child(self.setting_row(
-                        "Install updates automatically",
-                        Some(
-                            "Checks every few hours. A new version installs when you've been away from the PC for \
-                             15 minutes, or the next time Raven starts.",
-                        ),
-                        switch("autoupdate").checked(s.auto_update).on_click(cx.listener(|this, v: &bool, _, cx| {
-                            let v = *v;
-                            this.update_settings(false, cx, |s| s.auto_update = v);
-                            if v {
-                                update::check_now(false);
-                            }
-                        })),
-                        cx,
-                    ))
-                    .child(self.setting_row(
-                        "Start with Windows",
-                        Some("Starts hidden in the tray and begins recording."),
-                        switch("autostart").checked(s.start_with_windows).on_click(cx.listener(|this, v: &bool, _, cx| {
-                            let v = *v;
-                            this.update_settings(false, cx, |s| s.start_with_windows = v)
-                        })),
-                        cx,
-                    ))
-                    .child(self.setting_row(
-                        "Closing the window keeps Raven in the tray",
-                        Some("When off, closing the window quits Raven and stops recording."),
-                        switch("totray").checked(s.close_to_tray).on_click(cx.listener(|this, v: &bool, _, cx| {
-                            let v = *v;
-                            this.update_settings(false, cx, |s| s.close_to_tray = v)
-                        })),
-                        cx,
-                    ))
-                    .child(self.setting_row(
-                        "Show a popup when a clip is saved",
-                        Some("In the corner of the screen you clipped, over your game. It isn't recorded, and games in exclusive fullscreen hide it."),
-                        switch("popup").checked(s.popup_on_clip).on_click(cx.listener(|this, v: &bool, _, cx| {
-                            let v = *v;
-                            this.update_settings(false, cx, |s| s.popup_on_clip = v)
-                        })),
-                        cx,
-                    ))
-                    .child(self.setting_row(
-                        "Play a sound when you clip",
-                        None,
-                        switch("sound").checked(s.sound_on_clip).on_click(cx.listener(|this, v: &bool, _, cx| {
-                            let v = *v;
-                            this.update_settings(false, cx, |s| s.sound_on_clip = v)
-                        })),
-                        cx,
-                    ))
-                    .when(s.sound_on_clip, |d| {
-                        let current = match &s.clip_sound {
-                            Some(p) => format!("Using {}", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
-                            None => "Using the built-in sound.".to_string(),
-                        };
-                        d.child(self.setting_row(
-                            "Clip sound",
-                            Some(&current),
-                            h_flex()
-                                .gap_1()
-                                .child(button("play-sound").icon(IconName::Play).ghost().small().tooltip("Play").on_click(
-                                    cx.listener(|_, _, _, _| shell::play_clip_sound()),
-                                ))
-                                .child(button("choose-sound").label("Choose…").outline().small().on_click(cx.listener(
-                                    |this, _, window, cx| this.choose_clip_sound(window, cx),
-                                )))
-                                .when(s.clip_sound.is_some(), |d| {
-                                    d.child(button("reset-sound").label("Use built-in").ghost().small().on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            let _ = shell::set_clip_sound(None, false);
-                                            this.update_settings(false, cx, |s| s.clip_sound = None);
-                                        },
-                                    )))
-                                }),
-                            cx,
-                        ))
-                        .child(self.setting_row(
-                            "Clip sound volume",
-                            Some("Above 100% makes it louder than the sound itself, for when Windows is turned down."),
-                            h_flex()
-                                .gap_3()
-                                .items_center()
-                                .child(div().w(px(180.)).child(Slider::new(&self.clip_volume)))
-                                .child(
-                                    div()
-                                        .w(px(44.))
-                                        .text_sm()
-                                        .text_right()
-                                        .child(format!("{:.0}%", self.clip_volume.read(cx).value().start())),
-                                ),
-                            cx,
-                        ))
-                    })
-                    .child(self.advanced_header(cx))
-                    .when(s.advanced_open, |d| d.child(self.render_advanced(encoder, cx)))
-                    .child(
-                        h_flex().pt_6().gap_2().child(
-                            button("pause")
+            .child(v_flex().flex_none().max_w(px(860.)).px_6()
+                .child(div().text_xl().font_bold().child("Settings"))
+                .child(tabs))
+            .child(div().id(("settings", tab as usize)).flex_1().min_h_0().overflow_y_scroll()
+                .child(v_flex().max_w(px(860.)).px_6().pb_10()
+                    .when(tab == SettingsTab::Recording, |d| d
+                        .child(h_flex().items_center().justify_between().pt_4().pb_1()
+                            .child(div().text_base().font_semibold().child("Screens & hotkeys"))
+                            .child(button("pause")
                                 .label(if self.capture.is_paused() { "Resume recording" } else { "Pause recording" })
                                 .outline()
                                 .small()
@@ -2432,58 +2268,271 @@ impl RavenApp {
                                     this.capture.set_paused(p);
                                     this.statuses = this.capture.statuses();
                                     cx.notify();
-                                })),
+                                }))))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(
+                            "Hotkeys still reach your game. Raven retries if a screen stops recording.",
+                        ))
+                        .child(monitors)
+                        .when(self.monitors.len() > 1, |d| d.child(self.render_all_screens_row(cx)))
+                        .child(self.render_short_clips(cx))
+                        .child(
+                            h_flex().pt_2().child(button("refresh-monitors").label("Re-detect screens").ghost().small().on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.monitors = monitors::enumerate();
+                                    let mons = this.monitors.clone();
+                                    this.update_settings(true, cx, |s| s.sync_monitors(&mons));
+                                    this.capture.apply(this.settings.clone(), this.monitors.clone());
+                                    cx.notify();
+                                }),
+                            )),
                         )
-                        .child(button("quit").label("Quit Raven").danger().small().on_click(cx.listener(|this, _, _, cx| {
-                            this.capture.stop_all();
-                            cx.quit();
-                        })))
-                        .child(div().flex_1())
-                        .child(button("uninstall").label("Uninstall Raven…").ghost().small().on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.confirm_uninstall = !this.confirm_uninstall;
-                                this.uninstall_clips = false;
-                                cx.notify();
-                            },
-                        ))),
+                        .child(heading("Clips"))
+                        .child(self.setting_row(
+                            "Clip length",
+                            Some("How far back each clip goes."),
+                            Self::dropdown(&self.selects.clip_len, SELECT_W),
+                            cx,
+                        ))
+                        .child(self.setting_row("Frame rate", None, Self::dropdown(&self.selects.fps, SELECT_W), cx))
+                        .child(self.setting_row("Quality", None, Self::dropdown(&self.selects.quality, SELECT_W), cx))
+                        .child(self.setting_row(
+                            "Resolution",
+                            Some("Native keeps frames on the GPU. Scaling down uses more CPU."),
+                            Self::dropdown(&self.selects.resolution, SELECT_W),
+                            cx,
+                        ))
+                        .child(self.setting_row(
+                            "Show mouse cursor",
+                            None,
+                            switch("cursor").checked(s.draw_mouse).on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let v = *v;
+                                this.update_settings(true, cx, |s| s.draw_mouse = v)
+                            })),
+                            cx,
+                        ))
                     )
-                    .when(self.confirm_uninstall, |d| d.child(self.render_uninstall(cx))),
+                    .when(tab == SettingsTab::Audio, |d| d
+                        .child(heading("Audio sources"))
+                        .child(self.setting_row(
+                            "Record system audio",
+                            Some("Saved as its own track."),
+                            switch("sysaudio").checked(s.record_system_audio).on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let v = *v;
+                                this.update_settings(true, cx, |s| s.record_system_audio = v)
+                            })),
+                            cx,
+                        ))
+                        .when(s.record_system_audio, |d| {
+                            d.child(self.setting_row(
+                                "Split System by app",
+                                Some("Adjust up to 6 apps separately. Other sounds stay in System."),
+                                switch("split-system").checked(s.split_system).on_click(cx.listener(|this, v: &bool, _, cx| {
+                                    let v = *v;
+                                    this.update_settings(true, cx, |s| s.split_system = v)
+                                })),
+                                cx,
+                            ))
+                            .child(self.setting_row(
+                                "Apps on their own track",
+                                Some("Kept out of System from the moment they start, with a track of their own. Clips only get an app's track if it made a sound. Add an app while it's playing sound."),
+                                div()
+                                    .w(px(SELECT_W))
+                                    .flex_none()
+                                    .child(Select::new(&self.app_select).small().placeholder("Add app").menu_width(px(240.)).empty(|_, cx: &App| {
+                                        div().p_2().text_xs().text_color(cx.theme().muted_foreground).child("No other app is playing sound right now.")
+                                    })),
+                                cx,
+                            ))
+                            .child(self.render_own_track_apps(cx))
+                        })
+                        .child(self.setting_row(
+                            "Record microphone",
+                            Some("Saved as a separate track, so you can mute it later."),
+                            switch("mic").checked(s.record_mic).on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let v = *v;
+                                this.update_settings(true, cx, |s| s.record_mic = v)
+                            })),
+                            cx,
+                        ))
+                        .when(s.record_mic, |d| {
+                            d.child(self.setting_row(
+                                "Microphone",
+                                Some("Which microphone to record."),
+                                div().w(px(SELECT_W)).flex_none()
+                                    .child(Select::new(&self.mic_select).small().menu_width(px(320.))),
+                                cx,
+                            ))
+                        })
+                    )
+                    .when(tab == SettingsTab::Storage, |d| d
+                        .child(heading("Clip storage"))
+                        .child(self.setting_row(
+                            "Clips folder",
+                            Some("Press Enter to apply. Clips are sorted into one folder per game."),
+                            h_flex()
+                                .gap_2().items_center()
+                                .w(px(TEXT_FIELD_W)).flex_none()
+                                .child(div().flex_1().child(Input::new(&self.clips_dir_input).small()))
+                                .child(button("open-clips").icon(IconName::FolderOpen).ghost().small().on_click(
+                                    cx.listener(|this, _, _, _| shell::open_folder(&this.settings.clips_dir)),
+                                )),
+                            cx,
+                        ))
+                        .child(self.setting_row(
+                            "Auto-cleanup",
+                            Some("Clears trash first, then older clips. Favorites and albums are protected outside trash."),
+                            switch("cleanup").checked(s.auto_cleanup).on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let v = *v;
+                                this.update_settings(false, cx, |s| s.auto_cleanup = v)
+                            })),
+                            cx,
+                        ))
+                        .child(self.setting_row(
+                            "Library size limit (GB)",
+                            Some(&if linked_size > 0 {
+                                format!(
+                                    "Library is using {}. Clips linked from Medal ({}) don't count and are never cleaned up.",
+                                    fmt_size(lib_size),
+                                    fmt_size(linked_size)
+                                )
+                            } else {
+                                format!("Library is using {}.", fmt_size(lib_size))
+                            }),
+                            div().w(px(SELECT_W)).flex_none().child(Input::new(&self.max_gb_input).small().disabled(!s.auto_cleanup)),
+                            cx,
+                        ))
+                        .child(heading("Import"))
+                        .child(self.render_medal(cx))
+                    )
+                    .when(tab == SettingsTab::App, |d| d
+                        .child(heading("Updates & startup"))
+                        .child(self.render_update_row(cx))
+                        .child(self.setting_row(
+                            "Install updates automatically",
+                            Some(
+                                "Checks every few hours. A new version installs when you've been away from the PC for \
+                                 15 minutes, or the next time Raven starts.",
+                            ),
+                            switch("autoupdate").checked(s.auto_update).on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let v = *v;
+                                this.update_settings(false, cx, |s| s.auto_update = v);
+                                if v {
+                                    update::check_now(false);
+                                }
+                            })),
+                            cx,
+                        ))
+                        .child(self.setting_row(
+                            "Start with Windows",
+                            Some("Starts hidden in the tray and begins recording."),
+                            switch("autostart").checked(s.start_with_windows).on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let v = *v;
+                                this.update_settings(false, cx, |s| s.start_with_windows = v)
+                            })),
+                            cx,
+                        ))
+                        .child(self.setting_row(
+                            "Close to tray",
+                            Some("When off, closing the window quits Raven and stops recording."),
+                            switch("totray").checked(s.close_to_tray).on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let v = *v;
+                                this.update_settings(false, cx, |s| s.close_to_tray = v)
+                            })),
+                            cx,
+                        ))
+                        .child(heading("Notifications"))
+                        .child(self.setting_row(
+                            "Clip and recording popups",
+                            Some("Shown on the affected screen and hidden from recordings."),
+                            h_flex().items_center().gap_2().flex_none()
+                                .when(s.popup_on_clip, |d| d.child(
+                                    button("preview-popup").label("Preview popup").outline().small()
+                                        .disabled(self.monitors.is_empty())
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            if let Some(m) = this.monitors.iter().find(|m| m.primary).or_else(|| this.monitors.first()) {
+                                                let detail = format!("{} · {} s", m.friendly_name, this.settings.clip_secs);
+                                                crate::popup::show(m, "Preview", &detail, true, this.settings.popup);
+                                            }
+                                        }))
+                                ))
+                                .child(switch("popup").checked(s.popup_on_clip).on_click(cx.listener(|this, v: &bool, _, cx| {
+                                    this.update_settings(false, cx, |s| s.popup_on_clip = *v)
+                                }))),
+                            cx,
+                        ))
+                        .when(s.popup_on_clip, |d| d
+                            .child(self.setting_row("Position", None, Self::dropdown(&self.selects.popup_corner, SELECT_W), cx))
+                            .child(self.setting_row("Size", None, Self::dropdown(&self.selects.popup_size, SELECT_W), cx))
+                            .child(self.setting_row("Duration", None, Self::dropdown(&self.selects.popup_time, SELECT_W), cx))
+                        )
+                        .child(heading("Clip sound"))
+                        .child(self.setting_row(
+                            "Play a sound when you clip",
+                            None,
+                            switch("sound").checked(s.sound_on_clip).on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let v = *v;
+                                this.update_settings(false, cx, |s| s.sound_on_clip = v)
+                            })),
+                            cx,
+                        ))
+                        .when(s.sound_on_clip, |d| {
+                            let current = match &s.clip_sound {
+                                Some(p) => format!("Using {}", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+                                None => "Using the built-in sound.".to_string(),
+                            };
+                            d.child(self.setting_row(
+                                "Sound file",
+                                Some(&current),
+                                h_flex().w(px(SELECT_W)).flex_none().items_center().gap_2()
+                                    .child(button("play-sound").icon(IconName::Play).outline().small().tooltip("Play clip sound").on_click(
+                                        cx.listener(|_, _, _, _| shell::play_clip_sound()),
+                                    ))
+                                    .child(button("choose-sound").label("Choose…").outline().small().flex_1().on_click(cx.listener(
+                                        |this, _, window, cx| this.choose_clip_sound(window, cx),
+                                    )))
+                                    .when(s.clip_sound.is_some(), |d| {
+                                        d.child(button("reset-sound").label("Use built-in").outline().small().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                let _ = shell::set_clip_sound(None, false);
+                                                this.update_settings(false, cx, |s| s.clip_sound = None);
+                                            },
+                                        )))
+                                    }),
+                                cx,
+                            ))
+                            .child(self.setting_row(
+                                "Volume",
+                                Some("Above 100% boosts the clip sound."),
+                                h_flex().w(px(SELECT_W)).flex_none().gap_2().items_center()
+                                    .child(div().flex_1().min_w_0().px_2().child(Slider::new(&self.clip_volume)))
+                                    .child(div().w(px(48.)).text_sm().text_right().text_color(theme.muted_foreground)
+                                        .child(format!("{:.0}%", self.clip_volume.read(cx).value().start()))),
+                                cx,
+                            ))
+                        })
+                        .child(
+                            h_flex().pt_4().gap_2().items_center().justify_end()
+                                .child(button("quit").label("Quit Raven").outline().small().on_click(cx.listener(|this, _, _, cx| {
+                                    this.capture.stop_all();
+                                    cx.quit();
+                                })))
+                                .child(button("uninstall").label("Uninstall Raven…").danger().small().on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.confirm_uninstall = !this.confirm_uninstall;
+                                        this.uninstall_clips = false;
+                                        cx.notify();
+                                    },
+                                ))),
+                        )
+                        .when(self.confirm_uninstall, |d| d.child(self.render_uninstall(cx)))
+                    )
+                    .when(tab == SettingsTab::Advanced, |d| d.child(self.render_advanced(encoder, cx)))
+                )
             )
     }
 
-    /// "Advanced", clickable to unfold the optional settings below it.
-    fn advanced_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.settings.advanced_open;
-        let theme = cx.theme();
-        h_flex()
-            .id("advanced-header")
-            .mt_6()
-            .pt_4()
-            .pb_1()
-            .gap_2()
-            .items_center()
-            .border_t_1()
-            .border_color(theme.border)
-            .cursor_pointer()
-            .hover(|d| d.text_color(theme.muted_foreground))
-            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size_4())
-            .child(div().text_base().font_bold().child("Advanced"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Encoder, sharing clips as links, log files"),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.update_settings(false, cx, |s| s.advanced_open = !s.advanced_open);
-            }))
-            .into_any_element()
-    }
-
-    /// Settings → Advanced: things most people never need to touch.
     fn render_advanced(&self, encoder: &str, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let heading = |t: &str| div().pt_4().pb_1().text_sm().font_semibold().child(t.to_string());
         v_flex()
             .child(heading("Recording"))
             .child(self.setting_row(
@@ -2495,9 +2544,7 @@ impl RavenApp {
             .child(heading("Uploads"))
             .child(
                 div().text_xs().text_color(theme.muted_foreground).child(
-                    "Optional. Lets you share a clip as a link from its page (Upload and copy link). Clips go to a \
-                     Raven clip host: a small Cloudflare Worker that you or a friend runs (the free plan is enough). \
-                     Whoever runs it gives you its address and your own key.",
+                    "To share clips by link, enter the address and key from your host.",
                 ),
             )
             .child(
@@ -2510,13 +2557,13 @@ impl RavenApp {
             .child(self.setting_row(
                 "Upload server",
                 Some("Press Enter to save."),
-                div().w(px(420.)).child(Input::new(&self.upload_server_input).small()),
+                div().w(px(TEXT_FIELD_W)).flex_none().child(Input::new(&self.upload_server_input).small()),
                 cx,
             ))
             .child(self.setting_row(
                 "Upload key",
                 Some("Your personal key. Press Enter to save."),
-                div().w(px(420.)).child(Input::new(&self.upload_key_input).small().mask_toggle()),
+                div().w(px(TEXT_FIELD_W)).flex_none().child(Input::new(&self.upload_key_input).small().mask_toggle()),
                 cx,
             ))
             .child(heading("Troubleshooting"))
@@ -2531,7 +2578,7 @@ impl RavenApp {
             .into_any_element()
     }
 
-    /// Settings → Import: bring clips over from Medal.
+    /// Settings → Storage → Import: bring clips over from Medal.
     fn render_medal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         const TITLE: &str = "Import from Medal";
         let find = |label: &'static str, disabled: bool, cx: &mut Context<Self>| {
@@ -2544,8 +2591,7 @@ impl RavenApp {
         let (desc, control) = match medal::status() {
             medal::Status::Found(scan) => return self.render_medal_found(scan, cx),
             medal::Status::Idle => (
-                "Adds your Medal clips to Raven without moving or copying them: each goes under its game, and you \
-                 pick which Medal albums come along."
+                "Choose which albums to import. Your files stay in Medal’s folders."
                     .to_string(),
                 find("Find Medal clips", false, cx),
             ),
@@ -2782,8 +2828,13 @@ impl RavenApp {
                 )))
             })
             .child(
-                h_flex()
-                    .gap_2()
+                h_flex().gap_2().items_center().justify_end()
+                    .child(button("uninstall-cancel").label("Cancel").outline().small().on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.confirm_uninstall = false;
+                            cx.notify();
+                        },
+                    )))
                     .child(button("uninstall-go").label("Uninstall").danger().small().on_click(cx.listener(
                         |this, _, window, cx| {
                             this.capture.stop_all();
@@ -2796,12 +2847,6 @@ impl RavenApp {
                                     this.capture.apply(this.settings.clone(), this.monitors.clone());
                                 }
                             }
-                        },
-                    )))
-                    .child(button("uninstall-cancel").label("Cancel").ghost().small().on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.confirm_uninstall = false;
-                            cx.notify();
                         },
                     ))),
             )
@@ -2867,6 +2912,9 @@ impl Render for RavenApp {
 
 /// Dropdowns for the settings that used to be rows of buttons.
 struct SettingSelects {
+    popup_corner: Entity<SelectState<Vec<String>>>,
+    popup_size: Entity<SelectState<Vec<String>>>,
+    popup_time: Entity<SelectState<Vec<String>>>,
     clip_len: Entity<SelectState<Vec<String>>>,
     short_clip_len: Entity<SelectState<Vec<String>>>,
     fps: Entity<SelectState<Vec<String>>>,
@@ -2875,8 +2923,13 @@ struct SettingSelects {
     encoder: Entity<SelectState<Vec<String>>>,
 }
 
-/// Width of the settings dropdowns.
+// Keep simple settings in one column. Paths and server details need more room.
 const SELECT_W: f32 = 220.;
+const TEXT_FIELD_W: f32 = 360.;
+
+fn heading(title: &'static str) -> Div {
+    div().pt_4().pb_1().text_base().font_semibold().child(title)
+}
 
 /// First entry of the microphone dropdown: follow the Windows default device.
 const DEFAULT_MIC: &str = "Windows default";

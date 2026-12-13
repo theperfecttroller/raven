@@ -6,6 +6,29 @@ use std::path::PathBuf;
 use crate::hotkey::{ClipTarget, Hotkey};
 use crate::paths;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PopupCorner {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PopupSettings {
+    pub corner: PopupCorner,
+    pub percent: u32,
+    pub duration_ms: u32,
+}
+
+impl Default for PopupSettings {
+    fn default() -> Self {
+        Self { corner: PopupCorner::TopRight, percent: 100, duration_ms: 2400 }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncoderChoice {
     Auto,
@@ -123,6 +146,7 @@ pub struct Settings {
     pub sound_on_clip: bool,
     /// Show a small "Clip saved" popup on the clipped screen.
     pub popup_on_clip: bool,
+    pub popup: PopupSettings,
     /// The user's own clip sound (any audio file); `None` = built-in.
     pub clip_sound: Option<PathBuf>,
     /// Clip sound loudness in percent (up to 300, for PCs turned down low).
@@ -139,8 +163,6 @@ pub struct Settings {
     pub games_collapsed: bool,
     /// The sidebar's "Albums" list is folded away.
     pub albums_collapsed: bool,
-    /// Settings → Advanced is unfolded.
-    pub advanced_open: bool,
     /// The newest version whose changes were shown (empty before the first
     /// version that tracks it). A newer running version shows its changelog.
     pub last_seen_version: String,
@@ -174,6 +196,7 @@ impl Default for Settings {
             close_to_tray: true,
             sound_on_clip: true,
             popup_on_clip: true,
+            popup: PopupSettings::default(),
             clip_sound: None,
             clip_sound_volume: 100,
             upload_server: String::new(),
@@ -181,7 +204,6 @@ impl Default for Settings {
             auto_update: true,
             games_collapsed: false,
             albums_collapsed: false,
-            advanced_open: false,
             last_seen_version: String::new(),
         }
     }
@@ -303,6 +325,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_settings_upgrade_and_round_trip() {
+        let mut s: Settings = serde_json::from_str(r#"{"popup_on_clip":false}"#).unwrap();
+        assert!(!s.popup_on_clip);
+        assert_eq!(s.popup, PopupSettings::default());
+        s.popup = PopupSettings { corner: PopupCorner::BottomLeft, percent: 125, duration_ms: 4000 };
+        let copy: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(copy.popup, s.popup);
+    }
 
     fn two_screens() -> Settings {
         // As 0.10.6 saved it: no short_hotkey yet.

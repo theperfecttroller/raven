@@ -125,11 +125,11 @@ Raven $version
    Keep raven.exe and the bin folder together.
 2. Run raven.exe. It lives in the system tray; clips go to Videos\Raven.
 3. Default hotkeys: F8 clips screen 1, F9 clips screen 2. Change them in
-   Settings > Screens & hotkeys.
+   Settings > Recording > Screens & hotkeys.
 4. To share clips as links, enter the upload server and your upload key in
-   Settings > Uploads (ask whoever runs the server for them).
+   Settings > Advanced > Uploads (ask whoever runs the server for them).
 
-To remove Raven: Settings > Uninstall Raven...
+To remove Raven: Settings > App > Uninstall Raven...
 
 ffmpeg (bin\ffmpeg.exe) is licensed under the GPL; see the licenses folder.
 "@ | Set-Content -Encoding UTF8 "$stage\README.txt"

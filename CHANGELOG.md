@@ -4,6 +4,13 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.11.1
+
+- split trim and audio into tabs. you can reset either one separately
+- cleaned up the library and split settings into tabs
+- changed the clip popup. pick a corner, size and duration in Settings > App
+- raven warns you and retries if a screen stops recording
+
 ## 0.11.0
 
 - **Save all screens** keeps each recording separate, even when two screens show the same app. Restarting recording while a save finishes keeps its replay buffer available.

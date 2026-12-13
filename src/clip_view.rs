@@ -71,6 +71,7 @@ pub struct ClipView {
     group_on: bool,
     /// The System group is unfolded.
     group_open: bool,
+    audio_tab: bool,
     title_input: Entity<InputState>,
     app_input: Entity<InputState>,
     tag_input: Entity<InputState>,
@@ -137,6 +138,8 @@ impl ClipView {
             }
         })
         .detach();
+        // The range label and save buttons depend on the current handles.
+        cx.subscribe_in(&trim, window, |_, _, _: &SliderEvent, _, cx| cx.notify()).detach();
         cx.subscribe_in(&title_input, window, |this, state, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 let v = state.read(cx).value().trim().to_string();
@@ -264,6 +267,7 @@ impl ClipView {
             group_vol: None,
             group_on: true,
             group_open: false,
+            audio_tab: false,
             title_input,
             app_input,
             tag_input,
@@ -290,25 +294,24 @@ impl ClipView {
 
     /// Effective volume of every track (muted = 0.0, 1.0 = unchanged); the
     /// System group's master scales the apps in it.
-    fn track_volumes(&self, cx: &App) -> Vec<f32> {
+    fn track_volumes<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = f32> + 'a {
         let group = match &self.group_vol {
             Some(s) if self.group_on => s.read(cx).value().start() / 100.0,
             Some(_) => 0.0,
             None => 1.0,
         };
         (0..self.info.tracks.len())
-            .map(|i| {
+            .map(move |i| {
                 let on = self.tracks_on.get(i).copied().unwrap_or(true);
                 let pct = self.track_vol.get(i).map(|s| s.read(cx).value().start()).unwrap_or(100.0);
                 let own = if on { pct / 100.0 } else { 0.0 };
                 if in_system_group(&self.info.tracks[i]) { own * group } else { own }
             })
-            .collect()
     }
 
     /// Audible tracks for the player, with their volumes.
     fn playback_tracks(&self, cx: &App) -> Vec<(usize, f32)> {
-        self.track_volumes(cx).into_iter().enumerate().filter(|(_, v)| *v > 0.001).collect()
+        self.track_volumes(cx).enumerate().filter(|(_, v)| *v > 0.001).collect()
     }
 
     fn trim_range(&self, cx: &App) -> (f64, f64) {
@@ -618,6 +621,24 @@ impl ClipView {
         cx.notify();
     }
 
+    fn reset_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.audio_tab {
+            self.group_on = true;
+            self.tracks_on.fill(true);
+            for slider in self.track_vol.iter().chain(self.group_vol.iter()) {
+                slider.update(cx, |s, cx| s.set_value(100.0, window, cx));
+            }
+            if self.playing {
+                self.pause(cx);
+                self.play(cx);
+            }
+        } else {
+            let end = self.info.duration as f32;
+            self.trim.update(cx, |s, cx| s.set_value(SliderValue::Range(0., end), window, cx));
+        }
+        cx.notify();
+    }
+
     /// Save the trim and/or track volumes, as a new clip or over the original.
     fn save_edit(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ready || self.busy.is_some() || (replace && self.clip.linked) {
@@ -628,9 +649,8 @@ impl ClipView {
             window.push_notification(Notification::warning("Pick a trim range of at least half a second."), cx);
             return;
         }
-        let trimmed = !(start <= 0.05 && end >= self.info.duration - 0.05);
-        let volumes = self.track_volumes(cx);
-        let remixed = volumes.iter().any(|v| (v - 1.0).abs() > 0.001);
+        let volumes: Vec<_> = self.track_volumes(cx).collect();
+        let (trimmed, remixed) = edit_changes(start, end, self.info.duration, volumes.iter().copied());
         if !trimmed && !remixed {
             window.push_notification(
                 Notification::info("Nothing to save yet: move the trim handles or change a track's volume."),
@@ -859,12 +879,12 @@ impl ClipView {
         let muted = |t: String| div().text_xs().text_color(theme.muted_foreground).child(t);
         let col = v_flex()
             .gap_1()
-            .child(div().text_xs().font_semibold().text_color(theme.muted_foreground).child("SHARE"));
+            .child(div().text_xs().font_semibold().text_color(theme.muted_foreground).child("Share"));
 
         let col = col.children(self.clip.earlier_uploads.iter().enumerate().map(|(i, up)| {
             let up = up.clone();
             let url = up.url.clone();
-            h_flex().gap_1()
+            h_flex().gap_2().items_center().flex_wrap()
                 .child(muted(format!("Earlier version · {}", up.id)))
                 .child(button(("earlier-open", i)).label("Open").ghost().xsmall()
                     .on_click(move |_, _, _| shell::open_url(&url)))
@@ -925,7 +945,7 @@ impl ClipView {
                 )
                 .child(
                     h_flex()
-                        .gap_1()
+                        .gap_2().items_center().flex_wrap()
                         .child(button("copy-link").label("Copy link").icon(IconName::Copy).primary().small().on_click(
                             cx.listener(move |_, _, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
@@ -952,6 +972,7 @@ impl ClipView {
                     h_flex()
                         .gap_2()
                         .items_center()
+                        .flex_wrap()
                         .child(muted(expires))
                         .child(
                             button("keep-upload")
@@ -998,6 +1019,12 @@ impl ClipView {
         let theme = cx.theme().clone();
         let (ts, te) = self.trim_range(cx);
         let dur = self.info.duration;
+        let audio = self.audio_tab && !self.track_vol.is_empty();
+        let (trimmed, remixed) = edit_changes(ts, te, dur, self.track_volumes(cx));
+        let changed = trimmed || remixed;
+        let can_save = self.ready && self.busy.is_none() && changed && te - ts >= 0.5;
+        let audio_modified = !self.group_on || self.tracks_on.contains(&false)
+            || self.track_vol.iter().chain(self.group_vol.iter()).any(|s| s.read(cx).value().start() != 100.);
         v_flex()
             .gap_2()
             .child(
@@ -1067,30 +1094,40 @@ impl ClipView {
                             .on_click(cx.listener(|this, _, window, cx| this.set_fullscreen(true, window, cx))),
                     ),
             )
-            .when(!self.track_vol.is_empty(), |d| d.child(self.render_audio(cx)))
             .child(
                 v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(div().text_sm().font_medium().child("Trim"))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(format!(
-                                "{} → {}  ({})",
-                                fmt_duration(ts),
-                                fmt_duration(te),
-                                fmt_duration(te - ts)
-                            ))),
-                    )
-                    .child(Slider::new(&self.trim))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
+                    .gap_3().p_3().rounded_lg().border_1().border_color(theme.border)
+                    .child(h_flex().items_center().gap_2()
+                        .child(h_flex().p_1().gap_1().rounded_md().bg(theme.secondary)
+                            .child(button("trim-tab").small().label(if trimmed { "Trim •" } else { "Trim" })
+                                .when(!audio, |b| b.primary()).when(audio, |b| b.ghost())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.audio_tab = false;
+                                    cx.notify();
+                                })))
+                            .when(!self.track_vol.is_empty(), |d| d.child(
+                                button("audio-tab").small().label(if audio_modified { "Audio •" } else { "Audio" })
+                                    .when(audio, |b| b.primary()).when(!audio, |b| b.ghost())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.audio_tab = true;
+                                        cx.notify();
+                                    }))
+                            )))
+                        .child(div().flex_1())
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(if audio {
+                            let n = self.track_vol.len();
+                            format!("{n} track{}", if n == 1 { "" } else { "s" })
+                        } else {
+                            format!("{} – {}", fmt_duration(ts), fmt_duration(te))
+                        }))
+                        .child(button("edit-reset").label("Reset").small().ghost()
+                            .disabled(self.busy.is_some() || !(if audio { audio_modified } else { trimmed }))
+                            .tooltip(if audio { "Reset all volumes and mutes" } else { "Restore full length" })
+                            .on_click(cx.listener(|this, _, window, cx| this.reset_panel(window, cx)))))
+                    .when(audio, |d| d.child(self.render_audio(cx)))
+                    .when(!audio, |d| d
+                        .child(div().px_2().child(Slider::new(&self.trim)))
+                        .child(h_flex().items_center().justify_between()
                             .child(button("set-start").label("Start here").ghost().small().on_click(cx.listener(|this, _, window, cx| {
                                 let (_, e) = this.trim_range(cx);
                                 let p = this.position.min(e - 0.5).max(0.0) as f32;
@@ -1103,27 +1140,24 @@ impl ClipView {
                                 this.trim.update(cx, |s, cx| s.set_value(SliderValue::Range(s0 as f32, p), window, cx));
                                 cx.notify();
                             })))
-                            .child(div().flex_1())
-                            .child(
-                                button("trim-copy")
-                                    .label("Save as new clip")
-                                    .outline()
-                                    .small()
-                                    .disabled(self.busy.is_some() || !self.ready)
-                                    .tooltip("Save the trim and audio volumes as a separate clip")
-                                    .on_click(cx.listener(|this, _, window, cx| this.save_edit(false, window, cx))),
-                            )
-                            .child(
-                                button("trim-replace")
-                                    .label("Replace original")
-                                    .primary()
-                                    .small()
-                                    .disabled(self.clip.linked || self.busy.is_some() || !self.ready)
-                                    .tooltip(if self.clip.linked { "Use Save as new clip to preserve the Medal original" }
-                                        else { "Save over this clip and recycle the original" })
-                                    .on_click(cx.listener(|this, _, window, cx| this.save_edit(true, window, cx))),
-                            ),
-                    ),
+                        ))
+                    .child(h_flex().pt_2().border_t_1().border_color(theme.border)
+                        .gap_2().items_center().flex_wrap()
+                        .child(div().text_xs().text_color(theme.muted_foreground)
+                            .child(if te - ts < 0.5 { "Min. 0.5 s".to_string() }
+                                else if remixed { format!("{} · Mixed", fmt_duration(te - ts)) }
+                                else { fmt_duration(te - ts) }))
+                        .child(div().flex_1())
+                        .when(!self.clip.linked, |d| d.child(
+                            button("trim-replace").label("Replace original").ghost().small()
+                                .disabled(!can_save)
+                                .tooltip("Save changes and move the original to the Recycle Bin")
+                                .on_click(cx.listener(|this, _, window, cx| this.save_edit(true, window, cx)))
+                        ))
+                        .child(button("trim-copy").label("Save copy").primary().small()
+                            .disabled(!can_save)
+                            .tooltip("Save the trim and audio mix as a new clip")
+                            .on_click(cx.listener(|this, _, window, cx| this.save_edit(false, window, cx))))),
             )
     }
 
@@ -1131,7 +1165,6 @@ impl ClipView {
     /// Apps inside System sit under a System row (folded away at first) whose
     /// slider turns all of them up or down.
     fn render_audio(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
         let tracks = self.info.tracks.clone();
         let mut members: Vec<usize> = (0..tracks.len()).filter(|&i| in_system_group(&tracks[i])).collect();
         // Other (Windows sounds and the rest) last.
@@ -1166,8 +1199,8 @@ impl ClipView {
                         let on = self.tracks_on.get(m).copied().unwrap_or(true);
                         let label = tracks[m].strip_prefix(crate::recorder::SYSTEM_PREFIX).unwrap_or(&tracks[m]).to_string();
                         let row = self.volume_row(("track", m), label, on, &slider, cx.listener(move |this, _, _, cx| this.toggle_track(m, cx)), cx);
-                        let row = row.child(div().w(px(24.)));
-                        rows.push(div().pl_6().child(row).into_any_element());
+                        rows.push(div().bg(cx.theme().secondary.opacity(0.5)).rounded_md()
+                            .child(row.child(div().w(px(24.)))).into_any_element());
                     }
                 }
                 continue;
@@ -1178,20 +1211,7 @@ impl ClipView {
             let row = row.when(self.group_vol.is_some(), |r| r.child(div().w(px(24.))));
             rows.push(row.into_any_element());
         }
-        v_flex()
-            .gap_1()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(div().text_sm().font_medium().child("Audio"))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Volumes are kept when you save")),
-            )
-            .children(rows)
-            .into_any_element()
+        v_flex().gap_1().children(rows).into_any_element()
     }
 
     /// Mute button, name, volume slider and percentage.
@@ -1207,7 +1227,8 @@ impl ClipView {
         let theme = cx.theme();
         let pct = slider.read(cx).value().start();
         h_flex()
-            .gap_3()
+            .py_1()
+            .gap_2()
             .items_center()
             .child(
                 button(id)
@@ -1228,7 +1249,7 @@ impl ClipView {
                     .whitespace_nowrap()
                     .child(name),
             )
-            .child(div().flex_1().when(!on, |d| d.opacity(0.4)).child(Slider::new(slider)))
+            .child(div().flex_1().min_w_0().px_2().when(!on, |d| d.opacity(0.4)).child(Slider::new(slider)))
             .child(
                 div()
                     .w(px(48.))
@@ -1249,8 +1270,8 @@ impl ClipView {
             .when(below, |d| d.w_full())
             .when(!below, |d| d.w(px(300.)).flex_none())
             .gap_3()
-            .child(v_flex().gap_1().child(label("TITLE")).child(Input::new(&self.title_input).small()))
-            .child(v_flex().gap_1().child(label("GAME / APP")).child(Input::new(&self.app_input).small()))
+            .child(v_flex().gap_1().child(label("Title")).child(Input::new(&self.title_input).small()))
+            .child(v_flex().gap_1().child(label("Game or app")).child(Input::new(&self.app_input).small()))
             .child(
                 div().text_xs().text_color(theme.muted_foreground).child(format!(
                     "{} · {} · {} · {}",
@@ -1274,7 +1295,7 @@ impl ClipView {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(label("TAGS"))
+                    .child(label("Tags"))
                     .child(h_flex().flex_wrap().gap_1().children(clip.tags.iter().enumerate().map(|(i, t)| {
                         let tag = t.clone();
                         h_flex()
@@ -1299,7 +1320,7 @@ impl ClipView {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(label("ALBUMS"))
+                    .child(label("Albums"))
                     .when(self.albums.is_empty(), |d| {
                         d.child(div().text_xs().text_color(theme.muted_foreground).child("Create albums with + in the sidebar."))
                     })
@@ -1321,11 +1342,11 @@ impl ClipView {
             )
             .child(
                 div().text_xs().text_color(theme.muted_foreground).child(if clip.is_kept() {
-                    "Auto-cleanup will keep this clip (favorite or in an album)."
+                    "Protected from auto-cleanup."
                 } else if clip.linked {
                     "Linked from Medal. Removing this entry leaves the original file in place."
                 } else {
-                    "Auto-cleanup may delete this clip when the library is full. Favorite it or add it to an album to keep it."
+                    "Favorite or add to an album to prevent auto-cleanup."
                 }),
             )
             .child(self.render_upload(cx))
@@ -1367,12 +1388,12 @@ impl Render for ClipView {
         let viewport = window.viewport_size();
         let stacked = viewport.width < px(1180.);
         // The video box takes the video's shape at the width it gets (window
-        // minus sidebar and padding, minus the details beside it), up to 70%
-        // of the window's height.
+        // minus sidebar and padding, minus the details beside it).
         let width = viewport.width - px(232. + 48.) - if stacked { px(0.) } else { px(24. + 300.) };
         let (vw, vh) = self.info.size;
         let shape = if vw > 0 && vh > 0 { vh as f32 / vw as f32 } else { 9.0 / 16.0 };
-        self.player_h = (width * shape).min(viewport.height * 0.7).max(px(200.));
+        // Keep the timeline and save actions in view on shorter windows.
+        self.player_h = (width * shape).min(viewport.height - px(338.)).max(px(200.));
         let player = div()
             .flex_1()
             .min_w(px(400.))
@@ -1442,8 +1463,25 @@ fn replace_with_backup(
     Ok(backup)
 }
 
+/// Keep the editor indicators and the export decision in sync. A group gain
+/// can cancel an individual track's gain, leaving the saved mix unchanged.
+fn edit_changes(start: f64, end: f64, duration: f64, mut volumes: impl Iterator<Item = f32>) -> (bool, bool) {
+    (start > 0.05 || end < duration - 0.05, volumes.any(|v| (v - 1.0).abs() > 0.001))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trim_and_audio_can_be_reset_independently() {
+        use super::edit_changes;
+        let edits = |end, mic| edit_changes(0., end, 30., [1., mic].into_iter());
+        assert_eq!(edits(30., 1.), (false, false));
+        assert_eq!(edits(24., 0.), (true, true));
+        assert_eq!(edits(30., 0.), (false, true));
+        assert_eq!(edits(24., 1.), (true, false));
+        assert_eq!(edit_changes(1., 30., 30., std::iter::empty()), (true, false));
+    }
+
     use super::replace_with_backup;
 
     #[test]
