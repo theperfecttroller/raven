@@ -400,6 +400,12 @@ impl Mixer {
             return;
         }
         let order = Order::new(&self.apps);
+        // Only parent/child pairs need correlation. Advance on the same chunk
+        // boundaries so a later app assignment never replays old measurements.
+        if order.anc.iter().all(Vec::is_empty) {
+            self.measured_to = Some(m + (end - m) / CHUNK * CHUNK);
+            return;
+        }
         let count = order.apps.len();
         let (mut vals, mut known, mut own) = (vec![[0.0f32; 2]; count], vec![false; count], vec![[0.0f32; 2]; count]);
         // (app, ancestor) → this chunk's dot, own energy, recording energy, frames.
@@ -1229,6 +1235,43 @@ mod tests {
         });
         let took = t.elapsed().as_secs_f64();
         println!("mixer: {took:.2} s for {secs} s of audio = {:.1}% of one core", took / secs as f64 * 100.0);
+    }
+
+    #[test]
+    fn independent_tracks_advance_the_measurement_clock() {
+        let mut mixer = Mixer::new(2);
+        for id in 1..=2 {
+            mixer.add_app(id);
+            mixer.set_output(id, Some(id as usize - 1));
+        }
+        mixer.measure(0, MAX_LAG + 3 * CHUNK + 12);
+        assert_eq!(mixer.measured_to, Some(3 * CHUNK));
+        mixer.set_ancestors(2, vec![1]);
+        mixer.measure(0, MAX_LAG + 4 * CHUNK);
+        assert_eq!(mixer.measured_to, Some(4 * CHUNK));
+    }
+
+    #[test]
+    #[ignore = "synthetic independent app benchmark"]
+    fn independent_mixer_cost() {
+        for active in [false, true] {
+            let a = sound(101, 30, |_| active, 0.1);
+            let b = sound(102, 30, |_| active, 0.1);
+            let all = mix(&[&a, &b]);
+            let recs = [
+                Rec { id: None, sound: &all, err: vec![(0, 0)], start: 0 },
+                Rec { id: Some(1), sound: &a, err: vec![(0, 50)], start: 0 },
+                Rec { id: Some(2), sound: &b, err: vec![(0, -100)], start: 0 },
+            ];
+            let t = std::time::Instant::now();
+            run(&recs, 8, |m| {
+                for id in 1..=2 {
+                    m.add_app(id);
+                    m.set_output(id, Some(id as usize - 1));
+                }
+            });
+            println!("independent active={active}: {:?}", t.elapsed());
+        }
     }
 
     #[test]

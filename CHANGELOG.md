@@ -4,6 +4,15 @@ What changed in each version of Raven. Raven shows the new entries the first
 time it starts after an update. Each version is a `## <version>` heading with
 one `- ` line per change.
 
+## 0.11.5
+
+- clips save faster, especially if you clip two screens at once
+- faster sorting and less memory use in large libraries
+- added a recording status dot and a button to clear your search
+- less disk usage while recording and less cpu usage with separate app audio
+- windows graphics capture can now resize video on the gpu
+- raven tries another encoder if your driver doesn't support NVENC
+
 ## 0.11.1
 
 - split trim and audio into tabs. you can reset either one separately

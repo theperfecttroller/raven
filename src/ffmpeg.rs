@@ -252,30 +252,41 @@ pub const NO_SUCH_OUTPUT: &str = "Failed to enumerate DXGI output";
 
 /// ffmpeg's messages when a GPU encoder can't work with the GPU the frames
 /// are on (NVENC, then Media Foundation).
-pub const ENCODER_REFUSED: [&str; 2] = ["OpenEncodeSessionEx failed", "Failed to set D3D manager"];
+pub const ENCODER_REFUSED: [&str; 3] = [
+    "OpenEncodeSessionEx failed", "Failed to set D3D manager",
+    "Driver does not support the required nvenc API version",
+];
 
-/// Video filter + encoder args for the live capture of one monitor, found at `gpu`.
-pub fn capture_video_args(settings: &Settings, encoder: Encoder, monitor: &Monitor, gpu: CaptureGpu, capture: Capture) -> Vec<String> {
+/// Return whether Windows Graphics Capture is scaling in the capture pass
+/// so the recorder can retry with the compatibility path on older drivers.
+pub fn capture_video_args(
+    settings: &Settings, encoder: Encoder, monitor: &Monitor, gpu: CaptureGpu,
+    capture: Capture, allow_gpu_scale: bool,
+) -> (Vec<String>, bool) {
     let fps = settings.fps;
     let mouse = if settings.draw_mouse { 1 } else { 0 };
+    let height = i64::from(monitor.height());
+    let target_h = settings.resolution.height().filter(|&h| i64::from(h) < height);
+    let resize = target_h.filter(|_| {
+        capture == Capture::Graphics && allow_gpu_scale && encoder != Encoder::X264 && monitor.width() > 0
+    }).map(|h| {
+        // Like scale=-2:H, round the proportional width to the nearest even pixel count.
+        let w = ((i64::from(monitor.width()) * i64::from(h) + height) / (2 * height)).max(1) * 2;
+        format!(":width={w}:height={h}:resize_mode=scale:scale_mode=bicubic")
+    });
     let mut graph = match capture {
         Capture::Duplication => format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse={mouse}", gpu.output),
         // Graphics Capture only delivers a frame when the screen changes; the
         // fps filter makes the rate constant like ddagrab's, so keyframes and
         // segments stay evenly spaced in time.
         Capture::Graphics => format!(
-            "gfxcapture=hmonitor={}:max_framerate={fps}:capture_cursor={mouse},fps={fps}",
-            monitor.hmonitor
+            "gfxcapture=hmonitor={}:max_framerate={fps}:capture_cursor={mouse}{},fps={fps}",
+            monitor.hmonitor, resize.as_deref().unwrap_or("")
         ),
     };
-    let monitor_height = monitor.height();
-    // At native resolution the GPU encoders take ddagrab's D3D11 textures
-    // directly (colour conversion happens on the GPU), which costs ~5% of a
-    // core instead of ~150%. Downscaling has to go through the CPU because
-    // scale_d3d11 can't allocate its textures on many drivers; x264 always
-    // needs CPU frames.
-    let target_h = settings.resolution.height().filter(|h| (*h as i64) < monitor_height as i64);
-    let needs_cpu_frames = encoder == Encoder::X264 || target_h.is_some();
+    // Desktop Duplication still needs software scaling. scale_d3d11 fails
+    // texture allocation on some drivers even when gfxcapture scaling works.
+    let needs_cpu_frames = encoder == Encoder::X264 || (target_h.is_some() && resize.is_none());
     if needs_cpu_frames {
         graph.push_str(",hwdownload,format=bgra,scale=");
         if let Some(h) = target_h {
@@ -297,7 +308,7 @@ pub fn capture_video_args(settings: &Settings, encoder: Encoder, monitor: &Monit
     // encoders mislabel it (Media Foundation tags it full-range RGB), which
     // makes players show washed-out blacks. Fix the labels in the bitstream.
     a.extend(["-bsf:v".into(), BT709_TAGS.into()]);
-    a
+    (a, resize.is_some())
 }
 
 pub const BT709_TAGS: &str =
@@ -431,7 +442,9 @@ pub struct ClipTrack {
 
 // Keep AAC packets close to their video frames. Large MPEG-TS payloads
 // otherwise hold audio past the point where the concat demuxer stops reading.
-pub const SEGMENT_OPTIONS: &str = "flush_packets=1:pes_payload_size=0";
+// The muxer writes PAT/PMT at each segment start. Repeat twice a second
+// within a segment instead of ten times. Keep packet flushing unchanged.
+pub const SEGMENT_OPTIONS: &str = "flush_packets=1:pes_payload_size=0:pat_period=0.5";
 pub const SEGMENT_TIMES: &str = "segments.csv";
 
 /// The segment muxer knows the exact cut times. Using container durations
@@ -519,21 +532,23 @@ pub fn concat_segments(
 
 /// Seek on the joined, indexed MP4. Input seeking keeps the prerequisite
 /// keyframe in the edit list while starting playback at the requested time.
-pub fn limit_replay(joined: &Path, secs: u32) -> Result<PathBuf> {
+pub fn limit_replay(joined: &Path, secs: u32) -> Result<(PathBuf, f64)> {
     let info = probe(joined).filter(|p| p.duration > 0.0 && p.width > 0)
         .context("No video in replay buffer")?;
     let skip = info.duration - secs as f64;
     if skip <= 0.05 {
-        return Ok(joined.to_owned());
+        return Ok((joined.to_owned(), info.duration));
     }
     let trimmed = joined.with_file_name("limited.mp4");
     let result = ffmpeg().args(["-v", "error", "-ss", &format!("{skip:.3}"), "-i"]).arg(joined)
         .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"]).arg(&trimmed).output()?;
-    if result.status.success() && probe(&trimmed).is_some_and(|p| p.width > 0 && (p.duration - secs as f64).abs() < 0.15) {
-        return Ok(trimmed);
+    if result.status.success() {
+        if let Some(p) = probe(&trimmed).filter(|p| p.width > 0 && (p.duration - secs as f64).abs() < 0.15) {
+            return Ok((trimmed, p.duration));
+        }
     }
     paths::log("Could not trim replay lead-in. Preserving the longer recording.");
-    Ok(joined.to_owned())
+    Ok((joined.to_owned(), info.duration))
 }
 
 /// A copy of a clip for sharing on the web: browsers and Discord only play an

@@ -286,9 +286,14 @@ impl Library {
 
     /// Register a freshly written clip file: probe it, thumbnail it, insert it.
     pub fn add_clip(&mut self, path: &Path, app: &str, monitor: &str) -> Result<i64> {
+        let duration = ffmpeg::probe(path).map(|p| p.duration).unwrap_or(0.0);
+        self.add_probed_clip(path, app, monitor, duration)
+    }
+
+    /// Replays already have a verified duration before the final file rename.
+    pub(crate) fn add_probed_clip(&mut self, path: &Path, app: &str, monitor: &str, duration: f64) -> Result<i64> {
         let app = self.game_name(app);
         let app = app.as_str();
-        let duration = ffmpeg::probe(path).map(|p| p.duration).unwrap_or(0.0);
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let created = chrono::Local::now().timestamp();

@@ -601,12 +601,12 @@ pub(crate) fn build_clip(
     let work = tempfile::Builder::new().prefix(".raven-save-").tempdir_in(&app_dir)?;
     let joined = work.path().join("joined.mp4");
     ffmpeg::concat_segments(&take, &joined, tracks, end - start, outpoint, late_outpoint, delay)?;
-    let ready = ffmpeg::limit_replay(&joined, secs)?;
+    let (ready, duration) = ffmpeg::limit_replay(&joined, secs)?;
     let base = format!("{} {}", sanitize(app), chrono::DateTime::<chrono::Local>::from(pressed).format("%Y-%m-%d %H-%M-%S"));
     let out = paths::publish(&ready, &app_dir, &base)
         .map_err(|e| anyhow::anyhow!("Couldn't publish recording in {}: {e}", app_dir.display()))?;
     paths::log(format!("clip {}: {} segments, outpoint {:?}", out.display(), end - start, outpoint));
-    library.lock().add_clip(&out, app, &monitor.friendly_name)
+    library.lock().add_probed_clip(&out, app, &monitor.friendly_name, duration)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -626,6 +626,8 @@ fn spawn_recorder_thread(
             let mut failures = 0u32;
             // Set once the GPU encoder has refused this screen's frames.
             let mut on_cpu = false;
+            let mut try_mf = false;
+            let mut allow_gpu_scale = true;
             // RAVEN_GRAPHICS_CAPTURE=1 forces Graphics Capture, for testing it
             // on PCs where Desktop Duplication works.
             let forced = std::env::var_os("RAVEN_GRAPHICS_CAPTURE").is_some_and(|v| v == "1");
@@ -660,12 +662,21 @@ fn spawn_recorder_thread(
                 }
                 // Worked out on every start: the GPU choice for ffmpeg can change.
                 let gpu = monitors::gpu_for_ffmpeg(&monitor, shell::gpu_preference(&paths::ffmpeg()));
-                let used = if on_cpu { Encoder::X264 } else { encoder_for_gpu(encoder, gpu) };
+                let used = if on_cpu {
+                    Encoder::X264
+                } else if try_mf && gpu.adapter == 0 {
+                    Encoder::MediaFoundation
+                } else {
+                    encoder_for_gpu(encoder, gpu)
+                };
                 paths::log(format!(
                     "[{tag}] on GPU {} (vendor {:#06x}) output {}, encoding with {}",
                     gpu.adapter, gpu.vendor, gpu.output, used.label()
                 ));
-                cmd.args(ffmpeg::capture_video_args(&settings, used, &monitor, gpu, capture));
+                let (video, scaled_on_gpu) = ffmpeg::capture_video_args(
+                    &settings, used, &monitor, gpu, capture, allow_gpu_scale,
+                );
+                cmd.args(video);
                 cmd.args(["-map", "[v]"]);
                 for (i, (_, src)) in feeds.iter().enumerate() {
                     cmd.args(["-map", &format!("{i}:a")]);
@@ -790,7 +801,20 @@ fn spawn_recorder_thread(
                             retry_now = true;
                             break;
                         }
-                        if used != Encoder::X264 && encoder_refused.load(Ordering::SeqCst) {
+                        let rejected = encoder_refused.load(Ordering::SeqCst);
+                        if rejected && used == Encoder::Nvenc && gpu.adapter == 0 && !try_mf {
+                            paths::log(format!("[{tag}] NVENC unavailable, trying Media Foundation"));
+                            try_mf = true;
+                            retry_now = true;
+                            break;
+                        }
+                        if scaled_on_gpu && health.last.is_none() {
+                            paths::log(format!("[{tag}] GPU resize failed to start, retrying with software scaling"));
+                            allow_gpu_scale = false;
+                            retry_now = true;
+                            break;
+                        }
+                        if used != Encoder::X264 && rejected {
                             paths::log(format!("[{tag}] {} can't encode this screen; using x264 (CPU) for it", used.label()));
                             on_cpu = true;
                             retry_now = true;
@@ -811,6 +835,10 @@ fn spawn_recorder_thread(
                                 let _ = events.send(AppEvent::StatusChanged);
                             }
                             Progress::Stalled => {
+                                if scaled_on_gpu {
+                                    allow_gpu_scale = false;
+                                    paths::log(format!("[{tag}] retrying stalled capture with software scaling"));
+                                }
                                 let message = format!("No new replay segments for {}s. Retrying…", health.missed);
                                 paths::log(format!("[{tag}] {message}"));
                                 *status.lock() = RecStatus::Error(message);

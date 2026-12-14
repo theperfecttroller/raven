@@ -70,6 +70,33 @@ impl SortBy {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab { Recording, Audio, Storage, App, Advanced }
 
+#[derive(Default)]
+struct SidebarCounts {
+    favorites: usize,
+    groups: Vec<(String, usize)>,
+    tags: Vec<String>,
+    albums: HashMap<i64, usize>,
+}
+
+impl SidebarCounts {
+    fn new(clips: &[Clip]) -> Self {
+        let mut tags: Vec<_> = Library::tag_set(clips).into_iter().collect();
+        tags.sort_by_cached_key(|t| t.to_lowercase());
+        let mut albums = HashMap::new();
+        for clip in clips {
+            for &id in &clip.albums {
+                *albums.entry(id).or_default() += 1;
+            }
+        }
+        Self {
+            favorites: clips.iter().filter(|c| c.favorite).count(),
+            groups: Library::app_groups(clips),
+            tags,
+            albums,
+        }
+    }
+}
+
 pub struct RavenApp {
     settings_tab: SettingsTab,
     last_recording_alert: HashMap<String, std::time::Instant>,
@@ -81,9 +108,11 @@ pub struct RavenApp {
     clips: Vec<Clip>,
     /// Clips in Raven's trash, most recently deleted first.
     trash: Vec<Clip>,
-    /// The clips the library grid is showing, in order (rows are built
-    /// lazily from it).
-    grid: Vec<Clip>,
+    /// Indices into clips. Invalidated along with the sidebar counts on reload.
+    grid: Vec<usize>,
+    grid_key: Option<(Page, SortBy, String)>,
+    grid_size: u64,
+    sidebar: SidebarCounts,
     /// Clips being saved right now (key, game): placeholder cards lead the grid.
     saving: Vec<(u64, String)>,
     /// Their games, for the ones leading the grid on this page.
@@ -497,6 +526,9 @@ impl RavenApp {
             clips: Vec::new(),
             trash: Vec::new(),
             grid: Vec::new(),
+            grid_key: None,
+            grid_size: 0,
+            sidebar: SidebarCounts::default(),
             saving: Vec::new(),
             grid_saving: Vec::new(),
             albums: Vec::new(),
@@ -562,10 +594,14 @@ impl RavenApp {
         let lib = self.library.lock();
         let (mut trash, clips): (Vec<Clip>, Vec<Clip>) = lib.clips().into_iter().partition(|c| c.trashed_at.is_some());
         trash.sort_by(|a, b| b.trashed_at.cmp(&a.trashed_at));
+        self.grid.clear();
+        self.grid_key = None;
+        self.grid_saving.clear();
         self.clips = clips;
         self.trash = trash;
         self.albums = lib.albums();
         drop(lib);
+        self.sidebar = SidebarCounts::new(&self.clips);
         if self.trash.is_empty() {
             self.confirm_empty = false;
         }
@@ -575,7 +611,9 @@ impl RavenApp {
             }
         }
         let clips = &self.clips;
-        self.selected.retain(|id| clips.iter().any(|c| c.id == *id));
+        if !self.selected.is_empty() {
+            self.selected = clips.iter().map(|c| c.id).filter(|id| self.selected.contains(id)).collect();
+        }
         if self.selected.is_empty() {
             self.confirm_delete = false;
         }
@@ -624,7 +662,8 @@ impl RavenApp {
         self.confirm_delete = false;
         let anchor = self.select_anchor.filter(|_| range);
         if let Some(anchor) = anchor {
-            let order: Vec<i64> = self.visible_clips(cx).iter().map(|c| c.id).collect();
+            self.refresh_grid(cx);
+            let order: Vec<i64> = self.grid.iter().map(|&i| self.clips[i].id).collect();
             if let (Some(a), Some(b)) = (order.iter().position(|x| *x == anchor), order.iter().position(|x| *x == id)) {
                 let (lo, hi) = (a.min(b), a.max(b));
                 self.selected.extend(&order[lo..=hi]);
@@ -637,8 +676,8 @@ impl RavenApp {
     }
 
     fn select_all_visible(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<i64> = self.visible_clips(cx).iter().map(|c| c.id).collect();
-        self.selected.extend(ids);
+        self.refresh_grid(cx);
+        self.selected.extend(self.grid.iter().map(|&i| self.clips[i].id));
         self.confirm_delete = false;
         cx.notify();
     }
@@ -1012,34 +1051,45 @@ impl RavenApp {
         cx.notify();
     }
 
-    fn visible_clips(&self, cx: &App) -> Vec<Clip> {
-        let q = self.search.read(cx).value().to_lowercase();
-        let mut v: Vec<Clip> = self
-            .clips
-            .iter()
-            .filter(|c| match &self.page {
-                Page::All | Page::Settings | Page::Trash => true,
-                Page::Favorites => c.favorite,
-                Page::App(a) => &c.app == a,
-                Page::Album(id) => c.albums.contains(id),
-                Page::Tag(t) => c.tags.iter().any(|x| x.eq_ignore_ascii_case(t)),
+    // Scrolling or toggling selection shouldn't re-run a library-wide search.
+    fn refresh_grid(&mut self, cx: &App) {
+        let query = self.search.read(cx).value().to_lowercase();
+        if self.grid_key.as_ref().is_some_and(|(p, sort, q)| p == &self.page && *sort == self.sort && *q == query) {
+            return;
+        }
+        self.grid = Self::filtered_grid(&self.clips, &self.page, self.sort, &query);
+        self.grid_size = self.grid.iter().map(|&i| self.clips[i].size).sum();
+        self.grid_key = Some((self.page.clone(), self.sort, query));
+    }
+
+    fn filtered_grid(clips: &[Clip], page: &Page, sort: SortBy, q: &str) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..clips.len())
+            .filter(|&i| {
+                let c = &clips[i];
+                match page {
+                    Page::All | Page::Settings | Page::Trash => true,
+                    Page::Favorites => c.favorite,
+                    Page::App(a) => &c.app == a,
+                    Page::Album(id) => c.albums.contains(id),
+                    Page::Tag(t) => c.tags.iter().any(|x| x.eq_ignore_ascii_case(t)),
+                }
             })
-            .filter(|c| {
+            .filter(|&i| {
+                let c = &clips[i];
                 q.is_empty()
-                    || c.title.to_lowercase().contains(&q)
-                    || c.app.to_lowercase().contains(&q)
-                    || c.monitor.to_lowercase().contains(&q)
-                    || c.tags.iter().any(|t| t.to_lowercase().contains(&q))
-                    || c.created_local().format("%Y-%m-%d").to_string().contains(&q)
+                    || c.title.to_lowercase().contains(q)
+                    || c.app.to_lowercase().contains(q)
+                    || c.monitor.to_lowercase().contains(q)
+                    || c.tags.iter().any(|t| t.to_lowercase().contains(q))
+                    || c.created_local().format("%Y-%m-%d").to_string().contains(q)
             })
-            .cloned()
             .collect();
-        match self.sort {
-            SortBy::Newest => v.sort_by(|a, b| b.created_at.cmp(&a.created_at)),
-            SortBy::Oldest => v.sort_by(|a, b| a.created_at.cmp(&b.created_at)),
-            SortBy::Longest => v.sort_by(|a, b| b.duration.total_cmp(&a.duration)),
-            SortBy::Largest => v.sort_by(|a, b| b.size.cmp(&a.size)),
-            SortBy::Title => v.sort_by_key(|c| c.title.to_lowercase()),
+        match sort {
+            SortBy::Newest => v.sort_by(|&a, &b| clips[b].created_at.cmp(&clips[a].created_at)),
+            SortBy::Oldest => v.sort_by(|&a, &b| clips[a].created_at.cmp(&clips[b].created_at)),
+            SortBy::Longest => v.sort_by(|&a, &b| clips[b].duration.total_cmp(&clips[a].duration)),
+            SortBy::Largest => v.sort_by(|&a, &b| clips[b].size.cmp(&clips[a].size)),
+            SortBy::Title => v.sort_by_cached_key(|&i| clips[i].title.to_lowercase()),
         }
         v
     }
@@ -1305,13 +1355,11 @@ impl RavenApp {
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let favorites = self.clips.iter().filter(|c| c.favorite).count();
-        let groups = Library::app_groups(&self.clips);
-        let mut tags: Vec<String> = Library::tag_set(&self.clips).into_iter().collect();
-        tags.sort_by_key(|t| t.to_lowercase());
+        let SidebarCounts { favorites, groups, tags, albums } = &self.sidebar;
         let theme = cx.theme().clone();
         let paused = self.capture.is_paused();
         let recording = self.statuses.iter().filter(|(_, s)| *s == RecStatus::Recording).count();
+        let starting = self.statuses.iter().any(|(_, s)| *s == RecStatus::Starting);
         let errors: Vec<String> = self
             .statuses
             .iter()
@@ -1320,6 +1368,18 @@ impl RavenApp {
                 _ => None,
             })
             .collect();
+
+        let (status, color) = if paused {
+            ("Recording paused".to_string(), theme.muted_foreground)
+        } else if !errors.is_empty() {
+            (format!("Recording {recording} of {} screens", self.monitors.len()), theme.danger)
+        } else if starting {
+            ("Starting recording…".to_string(), theme.yellow)
+        } else if recording == 0 {
+            ("Recording off".to_string(), theme.muted_foreground)
+        } else {
+            (format!("Recording {recording} screen{}", if recording == 1 { "" } else { "s" }), theme.green)
+        };
 
         v_flex()
             .w(px(SIDEBAR_W))
@@ -1348,27 +1408,27 @@ impl RavenApp {
                     .px_2()
                     .overflow_y_scroll()
                     .child(self.nav_item("nav-all", Some(IconName::LayoutDashboard.into()), "All clips".into(), Some(self.clips.len()), Page::All, cx))
-                    .child(self.nav_item("nav-fav", Some(IconName::Star.into()), "Favorites".into(), Some(favorites), Page::Favorites, cx))
+                    .child(self.nav_item("nav-fav", Some(IconName::Star.into()), "Favorites".into(), Some(*favorites), Page::Favorites, cx))
                     .child(self.games_header(groups.len(), cx))
-                    .children(groups.into_iter().enumerate().filter_map(|(i, (app, n))| {
+                    .children(groups.iter().enumerate().filter_map(|(i, (app, n))| {
                         // Folded away: only the game being looked at stays.
-                        let shown = !self.settings.games_collapsed || self.page == Page::App(app.clone());
-                        shown.then(|| self.nav_item(("nav-app", i), None, app.clone(), Some(n), Page::App(app), cx))
+                        let shown = !self.settings.games_collapsed || matches!(&self.page, Page::App(a) if a == app);
+                        shown.then(|| self.nav_item(("nav-app", i), None, app.clone(), Some(*n), Page::App(app.clone()), cx))
                     }))
                     .child(self.albums_header(cx))
                     .when(self.show_new_album, |d| d.child(div().px_1().pb_1().child(Input::new(&self.new_album).small())))
                     .children(self.albums.clone().into_iter().filter_map(|a| {
                         // Folded away: only the album being looked at stays.
                         let shown = !self.settings.albums_collapsed || self.page == Page::Album(a.id);
-                        let n = self.clips.iter().filter(|c| c.albums.contains(&a.id)).count();
+                        let n = albums.get(&a.id).copied().unwrap_or_default();
                         shown.then(|| self.nav_item(("nav-album", a.id as usize), Some(IconName::Folder.into()), a.name, Some(n), Page::Album(a.id), cx))
                     }))
                     .when(self.albums.is_empty() && !self.show_new_album && !self.settings.albums_collapsed, |d| {
                         d.child(div().px_2().text_xs().text_color(theme.muted_foreground).child("No albums yet"))
                     })
                     .when(!tags.is_empty(), |d| d.child(self.section_label("TAGS", cx)))
-                    .children(tags.into_iter().enumerate().map(|(i, t)| {
-                        self.nav_item(("nav-tag", i), None, format!("# {t}"), None, Page::Tag(t), cx)
+                    .children(tags.iter().enumerate().map(|(i, t)| {
+                        self.nav_item(("nav-tag", i), None, format!("# {t}"), None, Page::Tag(t.clone()), cx)
                     })),
             )
             .child(
@@ -1407,11 +1467,9 @@ impl RavenApp {
                         div().px_2().text_xs().text_color(theme.danger).line_clamp(2).child(e)
                     }))
                     .child(
-                        div().px_2().text_xs().text_color(theme.muted_foreground).child(if paused {
-                            "Recording paused".to_string()
-                        } else {
-                            format!("Recording {recording} of {} screens", self.monitors.len())
-                        }),
+                        h_flex().px_2().py_1().gap_2().items_center()
+                            .child(div().size(px(6.)).rounded_full().bg(color))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(status)),
                     )
                     .child(self.nav_item(
                         "nav-trash",
@@ -1501,7 +1559,8 @@ impl RavenApp {
     }
 
     fn render_library(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let clips = self.visible_clips(cx);
+        self.refresh_grid(cx);
+        let clips = &self.grid;
         // Placeholders for clips still saving, on the pages they'll land on.
         let searching = !self.search.read(cx).value().is_empty();
         let saving: Vec<String> = self
@@ -1519,9 +1578,8 @@ impl RavenApp {
             .map(|(_, app)| app.clone())
             .collect();
         let theme = cx.theme().clone();
-        let total: u64 = clips.iter().map(|c| c.size).sum();
+        let total = self.grid_size;
         let album_id = if let Page::Album(id) = self.page { Some(id) } else { None };
-        let _ = window;
 
         // Title (and Rename / Delete album) on the left; search, sort and the
         // folder button on the right, or on a row of their own below when
@@ -1542,7 +1600,9 @@ impl RavenApp {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child(format!("{} clip{} · {}", clips.len(), if clips.len() == 1 { "" } else { "s" }, fmt_size(total))),
+                            .child(format!("{} {}{} · {}", clips.len(),
+                                if searching { "result" } else { "clip" },
+                                if clips.len() == 1 { "" } else { "s" }, fmt_size(total))),
                     ),
             )
             // Albums and games can be renamed from their page.
@@ -1630,48 +1690,54 @@ impl RavenApp {
                     } else {
                         "No matching clips".to_string()
                     }))
+                    .when(searching, |d| d.child(button("clear-search").label("Clear search").outline().small()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search.update(cx, |input, cx| input.set_value("", window, cx));
+                            cx.notify();
+                        }))))
                     .into_any_element()
             } else {
-                // Only the rows on screen are built, so thousands of clips
-                // (a Medal import) stay smooth.
-                let width = window.viewport_size().width - px(SIDEBAR_W) - px(GRID_PAD * 2.);
-                let cols = ((width + px(CARD_GAP)) / px(CARD_W + CARD_GAP)).floor().max(1.) as usize;
-                // Clips still saving lead the grid as placeholder cards.
-                let rows = (saving.len() + clips.len()).div_ceil(cols);
-                self.grid = clips;
                 self.grid_saving = saving;
-                uniform_list(
-                    "grid",
-                    rows,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        range
-                            .map(|r| {
-                                let n = this.grid_saving.len();
-                                let start = r * cols;
-                                let end = (start + cols).min(n + this.grid.len());
-                                let cards: Vec<AnyElement> = (start..end)
-                                    .filter_map(|i| match i.checked_sub(n) {
-                                        None => Some(this.render_saving_card(i, cx)),
-                                        Some(i) => this.grid.get(i).cloned().map(|c| this.render_card(c, cx)),
-                                    })
-                                    .collect();
-                                h_flex()
-                                    .px(px(GRID_PAD))
-                                    .pb(px(CARD_GAP))
-                                    .gap(px(CARD_GAP))
-                                    .items_start()
-                                    .children(cards)
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1()
-                .into_any_element()
+                self.render_grid(window, false, cx)
             })
     }
 
-    /// Deleted clips: restore them, or delete them for good.
-    fn render_trash(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    // Keep both grids lazy. A large Trash should only load visible thumbnails.
+    fn render_grid(&self, window: &Window, trash: bool, cx: &mut Context<Self>) -> AnyElement {
+        let width = window.viewport_size().width - px(SIDEBAR_W) - px(GRID_PAD * 2.);
+        let cols = ((width + px(CARD_GAP)) / px(CARD_W + CARD_GAP)).floor().max(1.) as usize;
+        let count = if trash { self.trash.len() } else { self.grid_saving.len() + self.grid.len() };
+        uniform_list(
+            if trash { "trash-grid" } else { "grid" },
+            count.div_ceil(cols),
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                range.map(|r| {
+                    let start = r * cols;
+                    let cards = (start..(start + cols).min(count)).filter_map(|i| {
+                        if trash {
+                            return this.trash.get(i).map(|c| this.render_trash_card(c.clone(), cx));
+                        }
+                        // Pending saves lead the grid on the pages they'll land on.
+                        match i.checked_sub(this.grid_saving.len()) {
+                            None => Some(this.render_saving_card(i, cx)),
+                            Some(i) => this.grid.get(i).and_then(|&index| this.clips.get(index))
+                                .map(|c| this.render_card(c.clone(), cx)),
+                        }
+                    });
+                    h_flex()
+                        .px(px(GRID_PAD))
+                        .pb(px(CARD_GAP))
+                        .gap(px(CARD_GAP))
+                        .items_start()
+                        .children(cards)
+                }).collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .into_any_element()
+    }
+
+    fn render_trash(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let n = self.trash.len();
         let total: u64 = self.trash.iter().map(|c| c.size).sum();
@@ -1731,20 +1797,7 @@ impl RavenApp {
                     .child(div().child("The trash is empty. Deleted clips wait here until you restore them or delete them for good."))
                     .into_any_element()
             } else {
-                div()
-                    .id("trash-grid")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .px_6()
-                    .pb_6()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(CARD_GAP))
-                            .children(self.trash.clone().into_iter().map(|c| self.render_trash_card(c, cx))),
-                    )
-                    .into_any_element()
+                self.render_grid(window, true, cx)
             })
             .into_any_element()
     }
@@ -2297,7 +2350,7 @@ impl RavenApp {
                         .child(self.setting_row("Quality", None, Self::dropdown(&self.selects.quality, SELECT_W), cx))
                         .child(self.setting_row(
                             "Resolution",
-                            Some("Native keeps frames on the GPU. Scaling down uses more CPU."),
+                            Some("Native skips resizing. Desktop Duplication uses the CPU to scale down."),
                             Self::dropdown(&self.selects.resolution, SELECT_W),
                             cx,
                         ))
@@ -2881,7 +2934,7 @@ impl Render for RavenApp {
         } else if self.page == Page::Settings {
             self.render_settings(cx).into_any_element()
         } else if self.page == Page::Trash {
-            self.render_trash(cx)
+            self.render_trash(window, cx)
         } else {
             self.render_library(window, cx).into_any_element()
         };
@@ -3094,6 +3147,55 @@ fn show_changelog(entries: Vec<changelog::Entry>, title: String, window: &mut Wi
             ),
         )
     });
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::{Clip, Page, RavenApp, SortBy};
+
+    fn clip(id: i64) -> Clip {
+        Clip {
+            id, created_at: id, duration: id as f64, size: id as u64,
+            title: format!("Match {id}"), path: format!("clips/Match {id}.mp4").into(),
+            monitor: "Screen 1".into(), app: format!("Game {}", id % 25),
+            favorite: id % 2 == 0, thumb: Some(format!("thumbs/{id}.jpg").into()),
+            tags: vec!["play".into()], albums: vec![id % 8], trashed_at: None,
+            upload: None, revision: 0, earlier_uploads: vec![], linked: false,
+        }
+    }
+
+    #[test]
+    fn filter_and_sort_preserve_selection_order_and_counts() {
+        let mut clips = vec![clip(10), clip(2), clip(1)];
+        clips[0].title = "same".into();
+        clips[1].title = "SAME".into();
+        let rows = |page, sort, query| RavenApp::filtered_grid(&clips, &page, sort, query);
+        assert_eq!(rows(Page::Favorites, SortBy::Title, "same"), [0, 1]);
+        assert_eq!(rows(Page::Tag("PLAY".into()), SortBy::Oldest, ""), [2, 1, 0]);
+        assert_eq!(rows(Page::Album(2), SortBy::Largest, "screen"), [0, 1]);
+        assert_eq!(rows(Page::App("Game 2".into()), SortBy::Longest, ""), [1]);
+        let summary = super::SidebarCounts::new(&clips);
+        assert_eq!(summary.favorites, 2);
+        assert_eq!(summary.albums.get(&2), Some(&2));
+        assert_eq!(summary.tags, ["play"]);
+    }
+
+    #[test]
+    #[ignore = "synthetic large library benchmark"]
+    fn grid_cost() {
+        let clips: Vec<_> = (1..=10_000).rev().map(clip).collect();
+        for sort in [SortBy::Newest, SortBy::Title] {
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                let grid = RavenApp::filtered_grid(&clips, &Page::All, sort, "");
+                assert_eq!(grid.len(), clips.len());
+                std::hint::black_box(grid);
+            }
+            let grid = RavenApp::filtered_grid(&clips, &Page::All, sort, "");
+            println!("{}: {:.2} ms/grid, {} bytes of entries", sort.label(),
+                t.elapsed().as_secs_f64()*1000./21., std::mem::size_of_val(grid.as_slice()));
+        }
+    }
 }
 
 pub fn fmt_duration(secs: f64) -> String {

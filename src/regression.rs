@@ -71,6 +71,37 @@ fn screen(n: u32) -> Monitor {
 }
 
 #[test]
+fn graphics_scaling_keeps_the_full_frame_and_can_fall_back() {
+    use crate::config::Resolution;
+    use crate::monitors::CaptureGpu;
+    use ffmpeg::{Capture, Encoder};
+    let gpu = CaptureGpu { adapter: 0, output: 0, vendor: 0 };
+    let mut monitor = screen(0);
+    monitor.rect.right = 1920;
+    monitor.rect.bottom = 1080;
+    let graph = |resolution, encoder, capture, allow| {
+        let settings = Settings { resolution, ..Default::default() };
+        let (args, scaled) = ffmpeg::capture_video_args(&settings, encoder, &monitor, gpu, capture, allow);
+        let filter = args.windows(2).find(|pair| pair[0] == "-filter_complex").unwrap()[1].clone();
+        assert_eq!(scaled, filter.contains("resize_mode=scale"));
+        filter
+    };
+    for encoder in [Encoder::Nvenc, Encoder::MediaFoundation] {
+        let g = graph(Resolution::P720, encoder, Capture::Graphics, true);
+        assert!(g.contains("width=1280:height=720:resize_mode=scale:scale_mode=bicubic,fps="));
+        assert!(!g.contains("hwdownload"));
+        let fallback = graph(Resolution::P720, encoder, Capture::Graphics, false);
+        assert!(fallback.contains("hwdownload,format=bgra,scale=-2:720"));
+        assert!(graph(Resolution::P720, encoder, Capture::Duplication, true).contains("hwdownload"));
+        for size in [Resolution::Native, Resolution::P1080, Resolution::P1440] {
+            let g = graph(size, encoder, Capture::Graphics, true);
+            assert!(!g.contains("hwdownload") && !g.contains("resize_mode"));
+        }
+    }
+    assert!(graph(Resolution::P720, Encoder::X264, Capture::Graphics, true).contains("hwdownload"));
+}
+
+#[test]
 fn simultaneous_screens_keep_separate_files_and_correct_duration() {
     if !media_available() { return; }
     let root = tempfile::Builder::new().prefix("Raven's clips ").tempdir_in(".").unwrap();
@@ -99,11 +130,35 @@ fn simultaneous_screens_keep_separate_files_and_correct_duration() {
         assert!(c.path.is_absolute());
         assert_eq!(c.monitor, screen(n as u32).friendly_name);
         assert!((c.duration - 5.0).abs() < 0.15, "got {} s", c.duration);
-        assert_eq!(ffmpeg::probe(&c.path).unwrap().tracks, ["System"]);
+        let actual = ffmpeg::probe(&c.path).unwrap();
+        assert_eq!(actual.tracks, ["System"]);
+        assert_eq!(c.duration, actual.duration);
         let out = ffmpeg::ffmpeg().args(["-v", "error", "-i"]).arg(&c.path)
             .args(["-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]).output().unwrap();
         assert!(out.status.success() && out.stdout.len() >= 3);
         assert!(out.stdout[n * 2] > 200, "wrong screen content");
+    }
+}
+
+#[test]
+#[ignore = "synthetic save benchmark"]
+fn save_cost() {
+    if !media_available() { return; }
+    let root = tempfile::tempdir().unwrap();
+    let settings = Settings { clips_dir: root.path().to_owned(), ..Default::default() };
+    let lib = Arc::new(Mutex::new(Library::in_memory()));
+    let dir = root.path().join("segments");
+    segments(&dir, 35, "blue");
+    let pressed = fs::metadata(dir.join("seg_017.ts")).unwrap().modified().unwrap() - Duration::from_millis(600);
+    let tracks = [ClipTrack { index: 0, name: "System".into(), late: true }];
+    for count in [1, 2, 1, 2, 1, 2] {
+        let save = |i| build_clip(&dir, &settings, 30, &tracks, "Desktop", &screen(i), &lib, pressed,
+            Duration::from_millis(400)).unwrap();
+        let start = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for i in 0..count { let save = &save; s.spawn(move || save(i)); }
+        });
+        println!("{count} screen save: {:?}", start.elapsed());
     }
 }
 
@@ -128,6 +183,30 @@ fn replay_lengths_survive_a_partial_final_segment() {
         let audio = pcm.stdout.len() as f64 / 96000.0;
         assert!(pcm.status.success() && (audio - secs as f64).abs() < 0.15, "audio {audio} s for {secs}");
     }
+}
+
+#[test]
+fn replay_segments_open_independently_and_short_saves_keep_their_length() {
+    if !media_available() { return; }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("segments");
+    segments(&dir, 7, "blue");
+    for i in 0..4 {
+        let segment = dir.join(format!("seg_{i:03}.ts"));
+        let probe = ffmpeg::probe(&segment).unwrap();
+        assert_eq!((probe.width, probe.height), (160, 90));
+        assert_eq!(probe.tracks.len(), 1);
+        let status = ffmpeg::ffmpeg().args(["-v", "error", "-xerror", "-i"]).arg(segment)
+            .args(["-map", "0", "-f", "null", "-"]).status().unwrap();
+        assert!(status.success());
+    }
+    let settings = Settings { clips_dir: root.path().to_owned(), ..Default::default() };
+    let lib = Arc::new(Mutex::new(Library::in_memory()));
+    let id = build_clip(&dir, &settings, 30, &[], "Desktop", &screen(0), &lib,
+        SystemTime::now(), Duration::ZERO).unwrap();
+    let clip = lib.lock().clip(id).unwrap();
+    assert_eq!(clip.duration, ffmpeg::probe(&clip.path).unwrap().duration);
+    assert!((clip.duration - 7.).abs() < 0.15);
 }
 
 #[test]
