@@ -18,6 +18,18 @@ clips go in `Videos\Raven` by default\
 already have clips in medal? Settings > Storage > Find Medal clips (leaves the originals where they are)\
 closing the window keeps raven recording. to quit, right click the tray icon and choose Quit
 
+### replacing a medal clip
+(coming in the next update)
+
+raven only saves the clips you edit. your originals stay in medal
+
+- **Replace original** saves the edit in your raven clips folder and swaps it in for the link. same title, game, date, albums, tags and favorite status
+- **Save copy** keeps both in raven (the medal link and your edit)
+
+raven checks the edit before replacing the link. if the save fails, you still have the link\
+replacing it again only changes the raven copy. scanning medal again skips the original while the edit is in your library or trash\
+links you've already shared still play the old version. upload the edit for a new link
+
 ### uploads
 if you have a server and upload key, put both in Settings > Advanced > Uploads, then click Upload and copy link on a clip\
 editing a clip doesn't change a link you already sent. delete the old upload if you don't want it up anymore\
